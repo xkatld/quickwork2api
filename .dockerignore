@@ -1,0 +1,16 @@
+.git
+.agents
+.github
+AGENTS.md
+data
+**/*.db
+**/*.db-shm
+**/*.db-wal
+bin
+dist
+web/node_modules
+web/dist
+**/*.tsbuildinfo
+**/*.log
+**/*.exe
+page-signup.png
