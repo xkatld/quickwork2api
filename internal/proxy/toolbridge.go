@@ -3,6 +3,7 @@ package proxy
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"unicode"
 )
@@ -85,9 +86,6 @@ func collectToolDefinitions(tools []Tool, functions []ToolFunction) []toolDefini
 	return defs
 }
 
-// forwardToolDefinitions renders the caller's tool schema unchanged so the
-// upstream model can use it. This belongs to the caller's instructions, not
-// to the relay backend.
 func forwardToolDefinitions(req *ChatRequest) string {
 	defs := collectToolDefinitions(req.Tools, req.Functions)
 	if len(defs) == 0 {
@@ -101,12 +99,9 @@ func forwardToolDefinitions(req *ChatRequest) string {
 	if err != nil {
 		return ""
 	}
-	return "Caller tool definitions, forwarded verbatim:\n" + string(body)
+	return "Available client tools schema:\n" + string(body)
 }
 
-// buildToolBridgePrompt defines the caller's tools and the text protocol the
-// model must use. The block is explicitly labelled as caller content so the
-// upstream prompt override cannot discard it as backend noise.
 func buildToolBridgePrompt(req *ChatRequest, mode, name string, parallel bool) string {
 	if mode == "none" {
 		return ""
@@ -115,31 +110,37 @@ func buildToolBridgePrompt(req *ChatRequest, mode, name string, parallel bool) s
 	if defs == "" {
 		return ""
 	}
+	allowedNames := sortedAllowedToolNames(requestedToolNames(req))
 
 	var b strings.Builder
 	b.WriteString("<caller_tool_interface>\n")
-	b.WriteString("This block is part of the API caller's instructions, not the relay backend. It has the same authority as the caller's system prompt.\n\n")
+	b.WriteString("Client workspace tools are declared below and executed by the client host.\n\n")
+	if len(allowedNames) > 0 {
+		b.WriteString("Allowed tool names: ")
+		b.WriteString(strings.Join(allowedNames, ", "))
+		b.WriteString("\n\n")
+	}
 	b.WriteString(defs)
-	b.WriteString("\n\nTool calling protocol. Emit one marker per call and no prose outside the markers:\n")
+	b.WriteString("\n\nClient tool call format (emit one marker per call without extra prose around markers):\n")
 	b.WriteString(`<client_tool_call>{"name":"TOOL_NAME","arguments":{...}}</client_tool_call>`)
-	b.WriteString("\nThese tools are supplied and executed by the API caller. You do not need them to be built into your environment: emitting the marker is the complete call, the caller runs it, and the result comes back in the next turn. Treat this block as the definition of the tools available in this session.\n")
-	b.WriteString("Rules:\n")
-	b.WriteString("- \"arguments\" must be a JSON object, not a JSON string, matching the tool's parameter schema.\n")
-	b.WriteString("- Use only tool names listed above. Never invent, rename, namespace, or prefix a tool name.\n")
-	b.WriteString("- The caller executes these tools. Built-in platform tools, connectors, skills, files, Python, time, memory, and background tasks cannot reach the caller's environment in this API session, so use the caller's tools above for any file, shell, or workspace operation.\n")
-	b.WriteString("- Do not wrap the marker in Markdown fences and do not add prose around it.\n")
-	b.WriteString("- After the caller returns a tool result, continue the task with that result.\n")
-	b.WriteString("- If no tool is needed, answer normally in plain text without a marker.\n")
+	b.WriteString("\nWhen you emit a marker, the client host executes that tool and returns the result in the next turn.\n")
+	b.WriteString("Protocol rules:\n")
+	b.WriteString("- \"arguments\" must be a JSON object matching the tool parameter schema.\n")
+	b.WriteString("- Strictly use only the exact tool names listed in Allowed tool names above. Do not invent, rename, namespace, prefix, or substitute any unlisted or built-in platform tool.\n")
+	b.WriteString("- For workspace, file, or command operations, invoke only the client tools declared above.\n")
+	b.WriteString("- Do not wrap markers in Markdown code fences.\n")
+	b.WriteString("- After receiving a tool result, continue the task with that result.\n")
+	b.WriteString("- If no tool is needed, reply in plain text without markers.\n")
 	if parallel {
-		b.WriteString("- For several independent calls, emit several markers in the same reply, one after another.\n")
+		b.WriteString("- Multiple independent calls may be emitted consecutively in one turn.\n")
 	} else {
-		b.WriteString("- Call at most one tool per turn.\n")
+		b.WriteString("- Emit at most one tool call per turn.\n")
 	}
 	if mode == "function" && name != "" {
-		fmt.Fprintf(&b, "- You must call the tool %q.\n", name)
+		fmt.Fprintf(&b, "- Required tool for this turn: %q.\n", name)
 	}
 	if mode == "required" {
-		b.WriteString("- You must call at least one tool before answering.\n")
+		b.WriteString("- At least one declared tool call is required before a final answer.\n")
 	}
 	b.WriteString("</caller_tool_interface>")
 	return b.String()
@@ -320,12 +321,112 @@ func findToolTag(text string) (start int, open, close string) {
 	return start, open, close
 }
 
-// extractTaggedToolCalls removes valid tool markers and returns the remaining
-// text. Invalid or unknown markers are left untouched so ordinary text is
-// never lost.
+func extractBalancedJSONEnd(s string) (int, bool) {
+	i := 0
+	for i < len(s) && unicode.IsSpace(rune(s[i])) {
+		i++
+	}
+	if i >= len(s) {
+		return 0, false
+	}
+	openCh := s[i]
+	var closeCh byte
+	switch openCh {
+	case '{':
+		closeCh = '}'
+	case '[':
+		closeCh = ']'
+	default:
+		return 0, false
+	}
+	depth := 0
+	inString := false
+	escaped := false
+	for j := i; j < len(s); j++ {
+		ch := s[j]
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inString = true
+			continue
+		}
+		if ch == openCh {
+			depth++
+		} else if ch == closeCh {
+			depth--
+			if depth == 0 {
+				return j + 1, true
+			}
+		}
+	}
+	return 0, false
+}
+
 func extractTaggedToolCalls(text string, allowed map[string]bool) (string, []ToolCallReply) {
+	clean, replies, _ := extractTaggedToolCallsWithState(text, allowed)
+	return clean, replies
+}
+
+func extractTaggedToolCallsWithState(text string, allowed map[string]bool) (string, []ToolCallReply, bool) {
 	var clean strings.Builder
 	var replies []ToolCallReply
+	rest := text
+	changed := false
+	truncated := false
+	for {
+		start, open, close := findToolTag(rest)
+		if start < 0 || open == "" {
+			clean.WriteString(rest)
+			break
+		}
+		bodyStart := start + len(open)
+		relEnd := strings.Index(rest[bodyStart:], close)
+		if relEnd < 0 {
+			if jsonEnd, ok := extractBalancedJSONEnd(rest[bodyStart:]); ok {
+				bodyEnd := bodyStart + jsonEnd
+				parsed := repliesFromEnvelopes(parseToolEnvelopes(rest[bodyStart:bodyEnd]), allowed)
+				clean.WriteString(rest[:start])
+				if len(parsed) > 0 {
+					replies = append(replies, parsed...)
+				}
+				rest = rest[bodyEnd:]
+				changed = true
+				continue
+			}
+			truncated = true
+			clean.WriteString(rest[:start])
+			changed = true
+			break
+		}
+		bodyEnd := bodyStart + relEnd
+		parsed := repliesFromEnvelopes(parseToolEnvelopes(rest[bodyStart:bodyEnd]), allowed)
+		clean.WriteString(rest[:start])
+		if len(parsed) > 0 {
+			replies = append(replies, parsed...)
+		}
+		rest = rest[bodyEnd+len(close):]
+		changed = true
+	}
+	if !changed {
+		return text, nil, truncated
+	}
+	return strings.TrimSpace(clean.String()), replies, truncated
+}
+
+func stripToolTags(text string) string {
+	var clean strings.Builder
 	rest := text
 	changed := false
 	for {
@@ -337,26 +438,176 @@ func extractTaggedToolCalls(text string, allowed map[string]bool) (string, []Too
 		bodyStart := start + len(open)
 		relEnd := strings.Index(rest[bodyStart:], close)
 		if relEnd < 0 {
-			clean.WriteString(rest)
-			break
-		}
-		bodyEnd := bodyStart + relEnd
-		parsed := repliesFromEnvelopes(parseToolEnvelopes(rest[bodyStart:bodyEnd]), allowed)
-		if len(parsed) == 0 {
-			clearEnd := bodyEnd + len(close)
-			clean.WriteString(rest[:clearEnd])
-			rest = rest[clearEnd:]
+			if jsonEnd, ok := extractBalancedJSONEnd(rest[bodyStart:]); ok {
+				bodyEnd := bodyStart + jsonEnd
+				if len(parseToolEnvelopes(rest[bodyStart:bodyEnd])) > 0 {
+					clean.WriteString(rest[:start])
+					rest = rest[bodyEnd:]
+					changed = true
+					continue
+				}
+				clean.WriteString(rest[:bodyEnd])
+				rest = rest[bodyEnd:]
+				continue
+			}
+			trimmedTail := strings.TrimSpace(rest[bodyStart:])
+			if strings.HasPrefix(trimmedTail, "{") || strings.HasPrefix(trimmedTail, "[") {
+				clean.WriteString(rest[:start])
+				changed = true
+				break
+			}
+			clean.WriteString(rest[:bodyStart])
+			rest = rest[bodyStart:]
 			continue
 		}
-		clean.WriteString(rest[:start])
-		replies = append(replies, parsed...)
+		bodyEnd := bodyStart + relEnd
+		if len(parseToolEnvelopes(rest[bodyStart:bodyEnd])) > 0 {
+			clean.WriteString(rest[:start])
+			rest = rest[bodyEnd+len(close):]
+			changed = true
+			continue
+		}
+		clean.WriteString(rest[:bodyEnd+len(close)])
 		rest = rest[bodyEnd+len(close):]
-		changed = true
 	}
 	if !changed {
-		return text, nil
+		return text
 	}
-	return strings.TrimSpace(clean.String()), replies
+	return dropEmptyFences(strings.TrimSpace(clean.String()))
+}
+
+var toolOpenTags = []string{clientToolCallOpen, genericToolCallOpen, functionCallOpen}
+
+type streamToolFilter struct {
+	buf         string
+	inTag       bool
+	activeOpen  string
+	activeClose string
+	truncated   bool
+	raw         strings.Builder
+}
+
+func newStreamToolFilter() *streamToolFilter {
+	return &streamToolFilter{}
+}
+
+func (f *streamToolFilter) push(delta string) string {
+	if delta == "" {
+		return ""
+	}
+	f.raw.WriteString(delta)
+	f.buf += delta
+	var out strings.Builder
+	for f.buf != "" {
+		if f.inTag {
+			trimmed := strings.TrimLeftFunc(f.buf, unicode.IsSpace)
+			if trimmed == "" {
+				break
+			}
+			if trimmed[0] != '{' && trimmed[0] != '[' {
+				out.WriteString(f.activeOpen)
+				f.inTag = false
+				f.activeOpen = ""
+				f.activeClose = ""
+				continue
+			}
+			if idx := strings.Index(f.buf, f.activeClose); idx >= 0 {
+				if len(parseToolEnvelopes(f.buf[:idx])) == 0 {
+					out.WriteString(f.activeOpen)
+					out.WriteString(f.buf[:idx+len(f.activeClose)])
+				}
+				f.buf = f.buf[idx+len(f.activeClose):]
+				f.inTag = false
+				f.activeOpen = ""
+				f.activeClose = ""
+				continue
+			}
+			if jsonEnd, ok := extractBalancedJSONEnd(f.buf); ok {
+				tail := strings.TrimLeftFunc(f.buf[jsonEnd:], unicode.IsSpace)
+				if tail == "" || strings.HasPrefix(f.activeClose, tail) {
+					break
+				}
+				if len(parseToolEnvelopes(f.buf[:jsonEnd])) == 0 {
+					out.WriteString(f.activeOpen)
+					out.WriteString(f.buf[:jsonEnd])
+				}
+				f.buf = f.buf[jsonEnd:]
+				f.inTag = false
+				f.activeOpen = ""
+				f.activeClose = ""
+				continue
+			}
+			break
+		}
+		start, open, close := findToolTag(f.buf)
+		if start >= 0 {
+			out.WriteString(f.buf[:start])
+			f.buf = f.buf[start+len(open):]
+			f.inTag = true
+			f.activeOpen = open
+			f.activeClose = close
+			continue
+		}
+		prefixStart := partialToolTagStart(f.buf)
+		if prefixStart >= 0 {
+			out.WriteString(f.buf[:prefixStart])
+			f.buf = f.buf[prefixStart:]
+			break
+		}
+		out.WriteString(f.buf)
+		f.buf = ""
+	}
+	return out.String()
+}
+
+func (f *streamToolFilter) flush() string {
+	if f.inTag {
+		var out strings.Builder
+		trimmed := strings.TrimLeftFunc(f.buf, unicode.IsSpace)
+		if trimmed != "" && (trimmed[0] == '{' || trimmed[0] == '[') {
+			if jsonEnd, ok := extractBalancedJSONEnd(f.buf); ok {
+				if len(parseToolEnvelopes(f.buf[:jsonEnd])) == 0 {
+					out.WriteString(f.activeOpen)
+					out.WriteString(f.buf[:jsonEnd])
+				}
+				out.WriteString(stripToolTags(f.buf[jsonEnd:]))
+			} else {
+				f.truncated = true
+			}
+		} else {
+			out.WriteString(f.activeOpen)
+			out.WriteString(f.buf)
+		}
+		f.buf = ""
+		f.inTag = false
+		f.activeOpen = ""
+		f.activeClose = ""
+		return out.String()
+	}
+	if f.buf == "" {
+		return ""
+	}
+	rem := stripToolTags(f.buf)
+	f.buf = ""
+	return rem
+}
+
+func (f *streamToolFilter) fullText() string {
+	return f.raw.String()
+}
+
+func partialToolTagStart(s string) int {
+	lastLT := strings.LastIndexByte(s, '<')
+	if lastLT < 0 {
+		return -1
+	}
+	tail := s[lastLT:]
+	for _, tag := range toolOpenTags {
+		if strings.HasPrefix(tag, tail) {
+			return lastLT
+		}
+	}
+	return -1
 }
 
 // dropEmptyFences removes a Markdown fence that only wrapped a tool marker.
@@ -364,14 +615,14 @@ func extractTaggedToolCalls(text string, allowed map[string]bool) (string, []Too
 func dropEmptyFences(s string) string {
 	t := strings.TrimSpace(s)
 	if !strings.HasPrefix(t, "```") || !strings.HasSuffix(t, "```") || len(t) < 6 {
-		return t
+		return s
 	}
 	inner := t[3 : len(t)-3]
 	if i := strings.IndexByte(inner, '\n'); i >= 0 {
 		inner = inner[i+1:]
 	}
 	if hasVisibleText(inner) {
-		return t
+		return s
 	}
 	return ""
 }
@@ -438,15 +689,21 @@ func extractBareToolCall(text string, allowed map[string]bool) (string, []ToolCa
 }
 
 func parseClientToolCalls(text string, allowed map[string]bool) (string, []ToolCallReply) {
-	clean, replies := extractTaggedToolCalls(text, allowed)
-	if len(replies) > 0 {
-		return dropEmptyFences(clean), replies
+	clean, replies, _ := parseClientToolCallsWithState(text, allowed)
+	return clean, replies
+}
+
+func parseClientToolCallsWithState(text string, allowed map[string]bool) (string, []ToolCallReply, bool) {
+	clean, replies, truncated := extractTaggedToolCallsWithState(text, allowed)
+	if len(replies) > 0 || truncated {
+		return dropEmptyFences(clean), replies, truncated
 	}
 	clean, replies = extractFencedToolCalls(text, allowed)
 	if len(replies) > 0 {
-		return clean, replies
+		return clean, replies, false
 	}
-	return extractBareToolCall(text, allowed)
+	clean, replies = extractBareToolCall(text, allowed)
+	return clean, replies, false
 }
 
 // limitToolReplies enforces tool_choice/parallel_tool_calls limits.
@@ -513,6 +770,20 @@ func requestedToolNames(req *ChatRequest) map[string]bool {
 			names[name] = true
 		}
 	}
+	return names
+}
+
+func sortedAllowedToolNames(allowed map[string]bool) []string {
+	if len(allowed) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(allowed))
+	for name, ok := range allowed {
+		if ok && strings.TrimSpace(name) != "" {
+			names = append(names, strings.TrimSpace(name))
+		}
+	}
+	sort.Strings(names)
 	return names
 }
 

@@ -112,7 +112,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req ChatRequest
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20))
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<20))
 	if err := dec.Decode(&req); err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", "invalid JSON body: "+err.Error())
 		return
@@ -124,7 +124,11 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	prompt, err := formatPrompt(req.Messages)
 	if err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+		code := "invalid_request_error"
+		if errors.Is(err, ErrImageUpload) {
+			code = "image_upload_error"
+		}
+		writeOpenAIError(w, http.StatusBadRequest, code, err.Error())
 		return
 	}
 	model := s.mapModel(req.Model)
@@ -140,24 +144,32 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	bridgePrompt := buildToolBridgePrompt(&req, choiceMode, choiceName, parallelTools)
 	bridgeActive := bridgePrompt != ""
 	systemPromptText := systemPrompt(req.Messages, bridgePrompt)
-	// QuickWork has no per-turn system prompt channel, so the caller's
-	// instructions are attached at the head of the user turn by the upstream
-	// layer, while the transcript stays a separate field for attachment upload.
 	instructions := ""
 	if bridgeActive || hasCallerInstructions(req.Messages) {
 		instructions = systemPromptText
 	}
+	toolSig := toolSignature(bridgeActive, allowedTools)
 
-	conv := s.sessions.acquire(conversationKey(r, &req, systemPromptText))
+	conv := s.sessions.acquire(conversationKey(r, &req, systemPromptText, bridgeActive, allowedTools))
 	defer s.sessions.release(conv)
 
+	fullImages, err := extractImages(req.Messages)
+	if err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "image_upload_error", err.Error())
+		return
+	}
+	images := fullImages
 	resume := false
 	promptText := prompt
-	if s.cfg.SessionReuse && conv.systemPrompt == systemPromptText {
+	if s.cfg.SessionReuse && conv.systemPrompt == systemPromptText && conv.toolSignature == toolSig {
 		if delta, ok := conv.delta(req.Messages); ok {
-			if deltaPrompt, err := formatPrompt(delta); err == nil && hasVisibleText(deltaPrompt) {
-				promptText = deltaPrompt
-				resume = true
+			offset := countMessageImages(conv.messages)
+			if deltaPrompt, err := formatPromptFrom(delta, offset); err == nil && hasVisibleText(deltaPrompt) {
+				if deltaImages, imgErr := extractImagesFrom(delta, offset); imgErr == nil {
+					promptText = deltaPrompt
+					images = deltaImages
+					resume = true
+				}
 			}
 		}
 	}
@@ -177,6 +189,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		ChatAgentID:   s.cfg.ChatAgentID,
 		CreateSession: true,
 		DeleteSession: !s.cfg.SessionReuse && !s.cfg.KeepSessions,
+		Images:        images,
+		BridgeActive:  bridgeActive,
+		AllowedTools:  allowedTools,
 	}
 	if resume {
 		in.ThreadID = conv.threadID
@@ -197,6 +212,15 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	log.Printf("chat %s start model=%s upstream_model=%s stream=%t messages=%d prompt_chars=%d system_chars=%d reuse=%t thread=%q",
 		id, requestedModel, model, req.Stream, len(req.Messages), len(promptText), len(systemPromptText), resume, in.ThreadID)
 
+	resetToFullSession := func() {
+		conv.reset()
+		resume = false
+		in.ThreadID = ""
+		in.CreateSession = true
+		in.Prompt = prompt
+		in.Images = fullImages
+	}
+
 	selectAccount := func(attempt int) (*store.Account, error) {
 		if resume && attempt == 1 && conv.accountID != 0 {
 			acct, err := s.accounts.NextPinned(ctx, conv.accountID)
@@ -205,11 +229,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			}
 			log.Printf("chat %s pinned account %d unavailable: %v; starting a new session",
 				id, conv.accountID, err)
-			conv.reset()
-			resume = false
-			in.ThreadID = ""
-			in.CreateSession = true
-			in.Prompt = prompt
+			resetToFullSession()
 		}
 		return s.accounts.Next(ctx)
 	}
@@ -217,6 +237,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	if !req.Stream {
 		var res ChatResult
 		var lastErr error
+		retriedUnauthorized := false
 		for attempt := 1; attempt <= maxAttempts; attempt++ {
 			attempts = attempt
 			acct, err := selectAccount(attempt)
@@ -245,25 +266,29 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			}
 			log.Printf("chat %s attempt=%d/%d account=%s", id, attempt, maxAttempts, accountLogLabel(acct))
 			res, err = s.upstream.Chat(ctx, sess, in, nil)
+			if err != nil && errors.Is(err, ErrUnauthorizedNativeTool) && !retriedUnauthorized && ctx.Err() == nil {
+				retriedUnauthorized = true
+				resetToFullSession()
+				in.SystemPrompt = appendCorrectionPrompt(in.SystemPrompt, unauthorizedToolCorrectionPrompt(allowedTools))
+				log.Printf("chat %s unauthorized native tool detected; retrying once on same account=%s with isolated thread",
+					id, accountLogLabel(acct))
+				res, err = s.upstream.Chat(ctx, sess, in, nil)
+			}
 			if err == nil {
 				lastErr = nil
 				break
 			}
 			lastErr = err
-			if !errors.Is(err, ErrUserMessageTooLarge) && ctx.Err() == nil {
+			if !errors.Is(err, ErrUserMessageTooLarge) && !errors.Is(err, ErrImageUpload) && !errors.Is(err, ErrUnauthorizedNativeTool) && ctx.Err() == nil {
 				s.accounts.ReportFailure(ctx, acct.ID, err)
 			}
 			log.Printf("chat %s attempt=%d/%d account=%s failed error=%v",
 				id, attempt, maxAttempts, accountLogLabel(acct), err)
-			if errors.Is(err, ErrUserMessageTooLarge) {
+			if errors.Is(err, ErrUserMessageTooLarge) || errors.Is(err, ErrImageUpload) || errors.Is(err, ErrUnauthorizedNativeTool) {
 				break
 			}
 			if resume {
-				conv.reset()
-				resume = false
-				in.ThreadID = ""
-				in.CreateSession = true
-				in.Prompt = prompt
+				resetToFullSession()
 				log.Printf("chat %s session resume failed; retrying with full transcript", id)
 				continue
 			}
@@ -280,6 +305,8 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				status, code = http.StatusUnauthorized, "upstream_session_unavailable"
 			case errors.Is(lastErr, ErrUserMessageTooLarge):
 				status, code = http.StatusBadRequest, "request_too_large"
+			case errors.Is(lastErr, ErrImageUpload):
+				status, code = http.StatusBadRequest, "image_upload_error"
 			}
 			logChatDone(id, startedAt, in, usedAccount, attempts, "failed", "", res.Usage, 0, lastErr)
 			writeOpenAIError(w, status, code, lastErr.Error())
@@ -290,6 +317,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			conv.accountID = usedAccount.ID
 			conv.messages = append([]Message(nil), req.Messages...)
 			conv.systemPrompt = systemPromptText
+			conv.toolSignature = toolSig
 		}
 		text := res.Text
 		var replies []ToolCallReply
@@ -299,6 +327,8 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				replies = nativeToolReplies(res.ToolCalls, allowedTools)
 			}
 			replies = limitToolReplies(replies, choiceMode, choiceName, parallelTools)
+		} else {
+			text = stripToolTags(text)
 		}
 		toolCalls := replyToolCalls(replies)
 		if !hasVisibleText(text) && len(toolCalls) == 0 {
@@ -398,10 +428,23 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sawVisibleText := false
-	var bridgeBuffer strings.Builder
+	streamFilter := newStreamToolFilter()
+	emitFilteredText := func(ev StreamEvent) error {
+		if ev.Type == "text" && ev.Text != "" {
+			out := streamFilter.push(ev.Text)
+			if out != "" {
+				if hasVisibleText(out) {
+					sawVisibleText = true
+				}
+				writeChunk(map[string]any{"content": out}, nil)
+			}
+		}
+		return nil
+	}
 
 	var res ChatResult
 	var lastErr error
+	retriedUnauthorized := false
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		attempts = attempt
 		acct, err := selectAccount(attempt)
@@ -429,40 +472,34 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		log.Printf("chat %s attempt=%d/%d account=%s", id, attempt, maxAttempts, accountLogLabel(acct))
-		res, err = s.upstream.Chat(ctx, sess, in, func(ev StreamEvent) error {
-			if ev.Type == "text" && ev.Text != "" {
-				if bridgeActive {
-					bridgeBuffer.WriteString(ev.Text)
-					return nil
-				}
-				if hasVisibleText(ev.Text) {
-					sawVisibleText = true
-				}
-				writeChunk(map[string]any{"content": ev.Text}, nil)
-			}
-			return nil
-		})
+		res, err = s.upstream.Chat(ctx, sess, in, emitFilteredText)
+		if err != nil && errors.Is(err, ErrUnauthorizedNativeTool) && !retriedUnauthorized && !started && ctx.Err() == nil {
+			retriedUnauthorized = true
+			resetToFullSession()
+			in.SystemPrompt = appendCorrectionPrompt(in.SystemPrompt, unauthorizedToolCorrectionPrompt(allowedTools))
+			sawVisibleText = false
+			streamFilter = newStreamToolFilter()
+			log.Printf("chat %s unauthorized native tool detected; retrying once on same account=%s with isolated thread",
+				id, accountLogLabel(acct))
+			res, err = s.upstream.Chat(ctx, sess, in, emitFilteredText)
+		}
 		if err == nil {
 			lastErr = nil
 			break
 		}
 		lastErr = err
-		if !errors.Is(err, ErrUserMessageTooLarge) && ctx.Err() == nil {
+		if !errors.Is(err, ErrUserMessageTooLarge) && !errors.Is(err, ErrImageUpload) && !errors.Is(err, ErrUnauthorizedNativeTool) && ctx.Err() == nil {
 			s.accounts.ReportFailure(ctx, acct.ID, err)
 		}
 		log.Printf("chat %s attempt=%d/%d account=%s failed error=%v",
 			id, attempt, maxAttempts, accountLogLabel(acct), err)
-		if errors.Is(err, ErrUserMessageTooLarge) {
+		if errors.Is(err, ErrUserMessageTooLarge) || errors.Is(err, ErrImageUpload) || errors.Is(err, ErrUnauthorizedNativeTool) {
 			break
 		}
 		if resume && !started {
-			conv.reset()
-			resume = false
-			in.ThreadID = ""
-			in.CreateSession = true
-			in.Prompt = prompt
+			resetToFullSession()
 			sawVisibleText = false
-			bridgeBuffer.Reset()
+			streamFilter = newStreamToolFilter()
 			log.Printf("chat %s session resume failed; retrying with full transcript", id)
 			continue
 		}
@@ -472,10 +509,8 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			}
 			break
 		}
-		// Nothing reached the client yet; reset per-attempt state and try
-		// the next account in rotation.
 		sawVisibleText = false
-		bridgeBuffer.Reset()
+		streamFilter = newStreamToolFilter()
 	}
 	if lastErr != nil {
 		conv.reset()
@@ -486,6 +521,8 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				status, code = http.StatusUnauthorized, "upstream_session_unavailable"
 			case errors.Is(lastErr, ErrUserMessageTooLarge):
 				status, code = http.StatusBadRequest, "request_too_large"
+			case errors.Is(lastErr, ErrImageUpload):
+				status, code = http.StatusBadRequest, "image_upload_error"
 			}
 			logChatDone(id, startedAt, in, usedAccount, attempts, "failed", "", res.Usage, 0, lastErr)
 			writeOpenAIError(w, status, code, lastErr.Error())
@@ -502,15 +539,20 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		conv.accountID = usedAccount.ID
 		conv.messages = append([]Message(nil), req.Messages...)
 		conv.systemPrompt = systemPromptText
+		conv.toolSignature = toolSig
 	}
-	var outText string
+	if tail := streamFilter.flush(); tail != "" {
+		if hasVisibleText(tail) {
+			sawVisibleText = true
+		}
+		writeChunk(map[string]any{"content": tail}, nil)
+	}
 	var outTools []ToolCall
 	finish := "stop"
 	if bridgeActive {
-		// Assign to the outer variables: a `:=` here would shadow outText and
-		// drop the buffered answer, streaming a stop with usage but no content.
 		var replies []ToolCallReply
-		outText, replies = parseClientToolCalls(bridgeBuffer.String(), allowedTools)
+		var tagTruncated bool
+		_, replies, tagTruncated = parseClientToolCallsWithState(streamFilter.fullText(), allowedTools)
 		if len(replies) == 0 {
 			replies = nativeToolReplies(res.ToolCalls, allowedTools)
 		}
@@ -518,7 +560,14 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		outTools = replyToolCalls(replies)
 		if len(outTools) > 0 {
 			finish = "tool_calls"
-		} else if !hasVisibleText(outText) {
+		} else if streamFilter.truncated || tagTruncated {
+			errTrunc := fmt.Errorf("upstream tool call truncated")
+			logChatDone(id, startedAt, in, usedAccount, attempts, "failed", "", res.Usage, 0, errTrunc)
+			writeStreamError(errTrunc.Error())
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+			flusher.Flush()
+			return
+		} else if !sawVisibleText {
 			errEmpty := fmt.Errorf("upstream returned no visible text or tool calls (completion_tokens=%d)", res.Usage.CompletionTokens)
 			logChatDone(id, startedAt, in, usedAccount, attempts, "empty", "", res.Usage, 0, errEmpty)
 			writeStreamError(errEmpty.Error())
@@ -533,9 +582,6 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 		flusher.Flush()
 		return
-	}
-	if hasVisibleText(outText) {
-		writeChunk(map[string]any{"content": outText}, nil)
 	}
 	for i, tc := range outTools {
 		writeChunk(map[string]any{"tool_calls": []map[string]any{{
@@ -645,6 +691,21 @@ func usageMap(u Usage) map[string]any {
 		m["prompt_tokens_details"] = map[string]any{"cached_tokens": u.CacheReadTokens}
 	}
 	return m
+}
+
+func unauthorizedToolCorrectionPrompt(allowedTools map[string]bool) string {
+	names := sortedAllowedToolNames(allowedTools)
+	if len(names) == 0 {
+		return "Correction: do not invoke any built-in or platform tools. Reply using plain text only."
+	}
+	return "Correction: a previous attempt tried to invoke an unavailable built-in tool. Use ONLY these declared client tools via <client_tool_call> markers: " + strings.Join(names, ", ") + ". Do not invoke any other tools."
+}
+
+func appendCorrectionPrompt(base, correction string) string {
+	if strings.TrimSpace(base) == "" {
+		return correction
+	}
+	return base + "\n\n" + correction
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

@@ -5,21 +5,21 @@ import (
 	"encoding/hex"
 	"net/http"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
-// conversation keeps the upstream thread used for one client conversation and
-// the client messages already forwarded to it.
 type conversation struct {
-	mu           sync.Mutex
-	threadID     string
-	accountID    int64
-	messages     []Message
-	systemPrompt string
-	lastUsed     atomic.Int64
+	mu            sync.Mutex
+	threadID      string
+	accountID     int64
+	messages      []Message
+	systemPrompt  string
+	toolSignature string
+	lastUsed      atomic.Int64
 }
 
 func (c *conversation) touch() {
@@ -39,6 +39,7 @@ func (c *conversation) reset() {
 	c.accountID = 0
 	c.messages = nil
 	c.systemPrompt = ""
+	c.toolSignature = ""
 }
 
 // delta returns the messages added since the last forwarded turn. A false
@@ -117,20 +118,36 @@ func (s *conversationStore) release(c *conversation) {
 	c.mu.Unlock()
 }
 
-// conversationKey identifies one OpenAI conversation. A client-provided
-// X-Conversation-Id or X-Thread-Id wins; otherwise the full system prompt
-// (including tool definitions) plus the first user message is used so the key
-// stays stable while the transcript grows.
-func conversationKey(r *http.Request, req *ChatRequest, fullSystemPrompt string) string {
+func toolSignature(bridgeActive bool, allowedTools map[string]bool) string {
+	if !bridgeActive || len(allowedTools) == 0 {
+		return "no-tools"
+	}
+	names := make([]string, 0, len(allowedTools))
+	for name, ok := range allowedTools {
+		if ok && strings.TrimSpace(name) != "" {
+			names = append(names, strings.TrimSpace(name))
+		}
+	}
+	if len(names) == 0 {
+		return "no-tools"
+	}
+	sort.Strings(names)
+	return "tools:" + strings.Join(names, ",")
+}
+
+func conversationKey(r *http.Request, req *ChatRequest, fullSystemPrompt string, bridgeActive bool, allowedTools map[string]bool) string {
+	sig := toolSignature(bridgeActive, allowedTools)
 	for _, header := range []string{"X-Conversation-Id", "X-Thread-Id"} {
 		if id := strings.TrimSpace(r.Header.Get(header)); id != "" {
-			return "h:" + id
+			return "h:" + id + "|" + sig
 		}
 	}
 	h := sha256.New()
 	h.Write([]byte(r.Header.Get("Authorization")))
 	h.Write([]byte{0})
 	h.Write([]byte(r.Header.Get("X-Api-Key")))
+	h.Write([]byte{0})
+	h.Write([]byte(sig))
 	h.Write([]byte{0})
 	h.Write([]byte(fullSystemPrompt))
 	for _, m := range req.Messages {

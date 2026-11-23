@@ -25,9 +25,10 @@ const (
 	maxUserMessageBytes  = 63 * 1024
 )
 
-// ErrUserMessageTooLarge means the user_message frame cannot fit under the
-// upstream 64 KB per-frame limit even after trimming older prompt text.
-var ErrUserMessageTooLarge = errors.New("user_message exceeds the upstream 64 KB frame limit")
+var (
+	ErrUserMessageTooLarge    = errors.New("user_message exceeds the upstream 64 KB frame limit")
+	ErrUnauthorizedNativeTool = errors.New("upstream attempted unauthorized native tool execution")
+)
 
 type Upstream struct {
 	cfg *config.Config
@@ -37,7 +38,6 @@ func NewUpstream(cfg *config.Config) *Upstream {
 	return &Upstream{cfg: cfg}
 }
 
-// ChatInput is one upstream turn.
 type ChatInput struct {
 	Prompt        string
 	Model         string
@@ -47,6 +47,9 @@ type ChatInput struct {
 	ChatAgentID   string
 	CreateSession bool
 	DeleteSession bool
+	Images        []ImageInput
+	BridgeActive  bool
+	AllowedTools  map[string]bool
 }
 
 // ToolCallState is a native tool invocation reported by the QuickWork agent.
@@ -232,37 +235,34 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 		payload["thinking_effort"] = u.cfg.ThinkingEffort
 	}
 
-	// A single user_message is capped at 64 KB. When the caller's prompt is
-	// what pushes the frame over the limit, upload it out of band and send a
-	// short reference instead; the file bytes never enter the WebSocket frame.
-	// The normal trimming path below remains the fallback when the tenant
-	// attachment service is unavailable or blocked. Gateway transports use a
-	// different upload route and keep the trimming path for now.
+	var attachments []map[string]any
+	if len(in.Images) > 0 {
+		if isGatewayProvider(sess.Provider) || strings.TrimSpace(sess.TenantURL) == "" {
+			return ChatResult{}, fmt.Errorf("%w: tenant attachment upload unavailable for image attachments", ErrImageUpload)
+		}
+		for _, rawImg := range in.Images {
+			img, imgErr := fetchImageAttachment(ctx, sess, rawImg)
+			if imgErr != nil {
+				return ChatResult{}, imgErr
+			}
+			att, attErr := uploadAttachment(ctx, sess, threadID, img.Name, img.MimeType, img.Data)
+			if attErr != nil {
+				return ChatResult{}, fmt.Errorf("%w: %v", ErrImageUpload, attErr)
+			}
+			if strings.TrimSpace(att.Path) == "" {
+				return ChatResult{}, fmt.Errorf("%w: empty path returned for %s", ErrImageUpload, img.Name)
+			}
+			attachments = append(attachments, attachmentMeta("image", att))
+		}
+	}
+
 	if !isGatewayProvider(sess.Provider) && strings.TrimSpace(sess.TenantURL) != "" {
 		if n, err := userMessageBytes(payload); err == nil && n > maxUserMessageBytes {
-			name := attachmentPromptName(messageID)
-			if shouldAttachPrompt(len(in.Prompt)) {
-				att, attErr := uploadPromptAttachment(ctx, sess, threadID, name, []byte(in.Prompt))
-				if attErr != nil {
-					log.Printf("user_message attachment unavailable thread=%s bytes=%d: %v", threadID, len(in.Prompt), attErr)
-				} else if att.Path != "" {
-					payload["text"] = relayPrompt(in.SystemPrompt, attachmentShortText(att.Name))
-					meta := map[string]any{
-						"type":     "file",
-						"name":     att.Name,
-						"size":     att.Size,
-						"mimeType": attachmentMimeType,
-						"path":     att.Path,
-					}
-					if att.ID != "" {
-						meta["attachmentId"] = att.ID
-					}
-					payload["attachments"] = []map[string]any{meta}
-					log.Printf("user_message attachment thread=%s bytes=%d name=%s id=%s path=%s",
-						threadID, att.Size, att.Name, att.ID, att.Path)
-				}
-			}
+			attachments = attachOversizedTurn(ctx, sess, threadID, messageID, in, payload, attachments)
 		}
+	}
+	if len(attachments) > 0 {
+		payload["attachments"] = attachments
 	}
 
 	if err := fitUserMessage(payload); err != nil {
@@ -272,7 +272,7 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 		return ChatResult{}, fmt.Errorf("send user_message: %w", err)
 	}
 
-	result, err := u.readEvents(ctx, conn, gateway, threadID, onEvent)
+	result, err := u.readEvents(ctx, conn, gateway, threadID, in.BridgeActive, in.AllowedTools, onEvent)
 	result.ThreadID = threadID
 	if in.DeleteSession {
 		_ = send(map[string]any{"type": "session_delete", "payload": map[string]any{"session_id": threadID}})
@@ -351,7 +351,7 @@ func (u *Upstream) dialInfo(sess *Session) (wsURL string, headers http.Header, g
 	return parsed.String(), headers, gateway, nil
 }
 
-func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway bool, threadID string, onEvent EventFunc) (ChatResult, error) {
+func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway bool, threadID string, bridgeActive bool, allowedTools map[string]bool, onEvent EventFunc) (ChatResult, error) {
 	var result ChatResult
 	var text strings.Builder
 	sawMessageComplete := false
@@ -363,6 +363,48 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 	toolSent := make(map[string]bool)
 	rawArgs := make(map[string]string)
 	argsPartial := make(map[string]bool)
+	unauthorizedNativeTool := false
+	unauthorizedToolName := ""
+
+	checkUnauthorized := func(name string) {
+		if !bridgeActive {
+			return
+		}
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" {
+			unauthorizedNativeTool = true
+			if unauthorizedToolName == "" {
+				unauthorizedToolName = "unknown"
+			}
+			return
+		}
+		if resolveToolName(trimmed, allowedTools) == "" {
+			unauthorizedNativeTool = true
+			if unauthorizedToolName == "" {
+				unauthorizedToolName = trimmed
+			}
+		}
+	}
+
+	rejectUnauthorizedNative := func() error {
+		if !bridgeActive || !unauthorizedNativeTool {
+			return nil
+		}
+		rawText := text.String()
+		_, parsed := parseClientToolCalls(rawText, allowedTools)
+		if len(parsed) > 0 {
+			return nil
+		}
+		for _, id := range toolOrder {
+			if tc := toolCalls[id]; tc != nil && resolveToolName(tc.Name, allowedTools) != "" {
+				return nil
+			}
+		}
+		if hasVisibleText(stripToolTags(rawText)) {
+			return nil
+		}
+		return fmt.Errorf("%w: %s", ErrUnauthorizedNativeTool, unauthorizedToolName)
+	}
 
 	getTool := func(id, name string) *ToolCallState {
 		id = strings.TrimSpace(id)
@@ -436,6 +478,9 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 		if len(eventCounts) > 0 {
 			log.Printf("upstream events thread=%s counts=%v text_chars=%d tool_calls=%d",
 				threadID, eventCounts, text.Len(), len(toolOrder))
+		}
+		if err := rejectUnauthorizedNative(); err != nil {
+			return result, err
 		}
 		return result, nil
 	}
@@ -574,6 +619,7 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 				id = p.ToolCallID
 			}
 			tc := getTool(id, p.ToolName)
+			checkUnauthorized(tc.Name)
 			setToolArgs(tc, p.Arguments)
 			if err := emitTool(tc); err != nil {
 				res, _ := finish()
@@ -595,6 +641,7 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 				id = p.ToolCallID
 			}
 			tc := getTool(id, p.ToolName)
+			checkUnauthorized(tc.Name)
 			delta := p.InputDelta
 			if delta == "" {
 				delta = p.Progress.InputDelta
@@ -628,6 +675,7 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 				name = p.Title
 			}
 			tc := getTool(id, name)
+			checkUnauthorized(tc.Name)
 			args := p.RawInput
 			if len(args) == 0 {
 				args = p.RawInputSnake
@@ -670,6 +718,7 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 					name = item.Function.Name
 				}
 				tc := getTool(id, name)
+				checkUnauthorized(tc.Name)
 				args := item.Arguments
 				if len(args) == 0 {
 					args = item.Function.Arguments
@@ -681,8 +730,18 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 				}
 			}
 			if p.ContinuationExpected {
+				if bridgeActive && unauthorizedNativeTool {
+					_ = conn.Close()
+					res, _ := finish()
+					return res, fmt.Errorf("%w: %s", ErrUnauthorizedNativeTool, unauthorizedToolName)
+				}
 				completeDeadline = time.Time{}
 			} else {
+				if err := rejectUnauthorizedNative(); err != nil {
+					_ = conn.Close()
+					res, _ := finish()
+					return res, err
+				}
 				grace := u.cfg.CompleteGrace.Duration()
 				if grace <= 0 {
 					grace = 800 * time.Millisecond
@@ -792,13 +851,42 @@ func truncateText(s string, max int) string {
 	return s[:max] + "…"
 }
 
-// fitUserMessage keeps the user_message payload under the upstream limit.
-// Upstream checks the reassembled user_message JSON, so WebSocket
-// fragmentation or multiple user_message frames cannot carry one oversized
-// turn: extra frames would become separate turns. Trim within the single frame
-// instead. The middle of the prompt text is removed, preserving its beginning
-// and its end (where the tool interface and the user request sit). Trimming is
-// byte-based because the upstream limit is bytes, not runes.
+func attachOversizedTurn(ctx context.Context, sess *Session, threadID, messageID string, in ChatInput, payload map[string]any, attachments []map[string]any) []map[string]any {
+	promptText := in.Prompt
+	sysText := in.SystemPrompt
+	bgText, bridgeBlock := splitBridgePrompt(sysText)
+
+	if len(bgText) >= attachmentMinPromptSize || (!shouldAttachPrompt(len(promptText)) && strings.TrimSpace(bgText) != "") {
+		bgText = sanitizeSystemInstructions(bgText)
+		ctxName := attachmentContextName(messageID)
+		att, err := uploadAttachment(ctx, sess, threadID, ctxName, attachmentMimeType, []byte(bgText))
+		if err != nil {
+			log.Printf("user_message context attachment unavailable thread=%s bytes=%d: %v", threadID, len(bgText), err)
+		} else if att.Path != "" {
+			attachments = append(attachments, attachmentMeta("file", att))
+			sysText = bridgeBlock
+			promptText = attachmentContextShortText(att.Name) + "\n\n" + promptText
+			payload["text"] = relayPrompt(sysText, promptText)
+			log.Printf("user_message context attachment thread=%s bytes=%d name=%s id=%s path=%s",
+				threadID, att.Size, att.Name, att.ID, att.Path)
+		}
+	}
+
+	if n, err := userMessageBytes(payload); err == nil && n > maxUserMessageBytes && shouldAttachPrompt(len(promptText)) {
+		name := attachmentPromptName(messageID)
+		att, err := uploadAttachment(ctx, sess, threadID, name, attachmentMimeType, []byte(promptText))
+		if err != nil {
+			log.Printf("user_message attachment unavailable thread=%s bytes=%d: %v", threadID, len(promptText), err)
+		} else if att.Path != "" {
+			attachments = append(attachments, attachmentMeta("file", att))
+			payload["text"] = relayPrompt(sysText, attachmentShortText(att.Name))
+			log.Printf("user_message attachment thread=%s bytes=%d name=%s id=%s path=%s",
+				threadID, att.Size, att.Name, att.ID, att.Path)
+		}
+	}
+	return attachments
+}
+
 func fitUserMessage(payload map[string]any) error {
 	wrap := func() ([]byte, error) {
 		return json.Marshal(map[string]any{"type": "user_message", "payload": payload})
@@ -813,23 +901,22 @@ func fitUserMessage(payload map[string]any) error {
 	original := len(body)
 	text, _ := payload["text"].(string)
 
-	// 1. The prompt text is the normal overflow source; trim its middle first.
 	if len(text) > 4096 {
-		payload["text"] = shrinkToLimit(text, func(s string) ([]byte, error) {
+		payload["text"] = shrinkPreservingBridge(text, func(s string) ([]byte, error) {
 			payload["text"] = s
 			return wrap()
-		}, textTrimMarker)
+		})
 		if body, err = wrap(); err != nil {
 			return err
 		}
 	}
 
-	// 2. If metadata plus text still overflow, shrink text down to the marker.
+	text, _ = payload["text"].(string)
 	if len(body) > maxUserMessageBytes && text != "" {
-		payload["text"] = shrinkToLimit(text, func(s string) ([]byte, error) {
+		payload["text"] = shrinkPreservingBridge(text, func(s string) ([]byte, error) {
 			payload["text"] = s
 			return wrap()
-		}, textTrimMarker)
+		})
 		if body, err = wrap(); err != nil {
 			return err
 		}
@@ -840,6 +927,50 @@ func fitUserMessage(payload map[string]any) error {
 	}
 	log.Printf("user_message trimmed %d -> %d bytes (limit %d)", original, len(body), maxUserMessageBytes)
 	return nil
+}
+
+func shrinkPreservingBridge(s string, wrap func(string) ([]byte, error)) string {
+	const openTag = "<caller_tool_interface>"
+	const closeTag = "</caller_tool_interface>"
+	closeIdx := strings.LastIndex(s, closeTag)
+	if closeIdx < 0 {
+		return shrinkToLimit(s, wrap, textTrimMarker)
+	}
+	start := strings.LastIndex(s[:closeIdx], openTag)
+	if start < 0 {
+		return shrinkToLimit(s, wrap, textTrimMarker)
+	}
+	end := closeIdx + len(closeTag)
+	bridge := s[start:end]
+	prefix := s[:start]
+	suffix := s[end:]
+
+	out := s
+	for range 6 {
+		body, err := wrap(out)
+		if err != nil || len(body) <= maxUserMessageBytes {
+			return out
+		}
+		over := len(body) - maxUserMessageBytes
+		if len(suffix) > 512 {
+			nextSuffix := shrinkMiddleWithMinKeep(suffix, over, textTrimMarker, 512)
+			if nextSuffix != suffix {
+				suffix = nextSuffix
+				out = prefix + bridge + suffix
+				continue
+			}
+		}
+		if len(prefix) > 256 {
+			nextPrefix := shrinkMiddleWithMinKeep(prefix, over, textTrimMarker, 256)
+			if nextPrefix != prefix {
+				prefix = nextPrefix
+				out = prefix + bridge + suffix
+				continue
+			}
+		}
+		return out
+	}
+	return out
 }
 
 const textTrimMarker = "\n\n[earlier conversation trimmed to fit the upstream 64 KB frame limit]\n\n"
@@ -864,11 +995,11 @@ func shrinkToLimit(s string, wrap func(string) ([]byte, error), marker string) s
 	return out
 }
 
-// shrinkMiddle removes about `remove` bytes from s while keeping 1/4 of the
-// retained text from the head and 3/4 from the tail. Slices are adjusted to
-// UTF-8 rune boundaries so the JSON stays valid.
 func shrinkMiddle(s string, remove int, marker string) string {
-	const minKeep = 4096
+	return shrinkMiddleWithMinKeep(s, remove, marker, 4096)
+}
+
+func shrinkMiddleWithMinKeep(s string, remove int, marker string, minKeep int) string {
 	target := len(s) - remove - len(marker)
 	if target < minKeep {
 		target = minKeep

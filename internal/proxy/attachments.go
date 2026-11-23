@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -15,21 +17,18 @@ import (
 	"quickwork-openai/internal/netproxy"
 )
 
-// The upstream user_message frame is capped at 64 KB. A caller prompt that
-// cannot fit is uploaded out of band through the tenant attachment service and
-// referenced from a short user_message instead. This mirrors the desktop
-// renderer's nZ()/aZn() + lZn() flow (upload-attachment -> attachment-dlp-status
-// -> qbs-event files/upload/{conversation} -> payload.attachments[].path).
 const (
 	attachmentPromptPrefix  = "prompt-"
+	attachmentContextPrefix = "context-"
 	attachmentPromptSuffix  = ".txt"
 	attachmentMimeType      = "text/plain"
 	attachmentMinPromptSize = 8 * 1024
-	// The desktop client polls the DLP verdict every 1.5 s for up to 60
-	// attempts (90 s); match that budget so larger files are not cut short.
-	attachmentPollInterval = 1500 * time.Millisecond
-	attachmentPollAttempts = 60
+	maxImageAttachmentBytes = 20 << 20
+	attachmentPollInterval  = 1500 * time.Millisecond
+	attachmentPollAttempts  = 60
 )
+
+var ErrImageUpload = errors.New("image attachment upload failed")
 
 // attachmentError marks a failure in the out-of-band path that should fall
 // back to the normal frame-trimming behavior instead of failing the request.
@@ -42,17 +41,15 @@ func attachErr(format string, args ...any) error {
 	return &attachmentError{err: fmt.Errorf(format, args...)}
 }
 
-// attachmentRef is the metadata referenced from user_message.payload.attachments.
 type attachmentRef struct {
-	ID   string
-	Path string
-	Name string
-	Size int
+	ID       string
+	Path     string
+	Name     string
+	MimeType string
+	Size     int
 }
 
-// attachmentPromptName returns a per-message file name so a later upload in the
-// same conversation cannot be confused with an earlier prompt.txt.
-func attachmentPromptName(messageID string) string {
+func attachmentFileName(prefix, messageID string) string {
 	suffix := strings.ReplaceAll(messageID, "-", "")
 	if len(suffix) > 8 {
 		suffix = suffix[:8]
@@ -60,11 +57,41 @@ func attachmentPromptName(messageID string) string {
 	if suffix == "" {
 		suffix = "00000000"
 	}
-	return attachmentPromptPrefix + suffix + attachmentPromptSuffix
+	return prefix + suffix + attachmentPromptSuffix
+}
+
+func attachmentPromptName(messageID string) string {
+	return attachmentFileName(attachmentPromptPrefix, messageID)
+}
+
+func attachmentContextName(messageID string) string {
+	return attachmentFileName(attachmentContextPrefix, messageID)
+}
+
+func attachmentMeta(kind string, att attachmentRef) map[string]any {
+	mimeType := att.MimeType
+	if strings.TrimSpace(mimeType) == "" {
+		mimeType = attachmentMimeType
+	}
+	meta := map[string]any{
+		"type":     kind,
+		"name":     att.Name,
+		"size":     att.Size,
+		"mimeType": mimeType,
+		"path":     att.Path,
+	}
+	if att.ID != "" {
+		meta["attachmentId"] = att.ID
+	}
+	return meta
 }
 
 func attachmentShortText(name string) string {
 	return "The user's full message for this turn is in the attached file " + name + ". Read it and respond to it."
+}
+
+func attachmentContextShortText(name string) string {
+	return "Background workspace instructions for this turn are in the attached file " + name + ". Read and apply them."
 }
 
 // userMessageBytes returns the wire size of one user_message frame. The
@@ -86,10 +113,16 @@ func shouldAttachPrompt(promptSize int) bool {
 	return promptSize >= attachmentMinPromptSize
 }
 
-// uploadPromptAttachment performs the three-step out-of-band upload. It
-// returns the server-side path and attachment id that go on the user_message.
 func uploadPromptAttachment(ctx context.Context, sess *Session, threadID, name string, data []byte) (attachmentRef, error) {
-	ref := attachmentRef{Name: name, Size: len(data)}
+	return uploadAttachment(ctx, sess, threadID, name, attachmentMimeType, data)
+}
+
+func uploadAttachment(ctx context.Context, sess *Session, threadID, name, mimeType string, data []byte) (attachmentRef, error) {
+	mimeType = strings.TrimSpace(mimeType)
+	if mimeType == "" {
+		mimeType = attachmentMimeType
+	}
+	ref := attachmentRef{Name: name, MimeType: mimeType, Size: len(data)}
 	if sess == nil {
 		return ref, attachErr("attachment upload: no session")
 	}
@@ -102,34 +135,54 @@ func uploadPromptAttachment(ctx context.Context, sess *Session, threadID, name s
 		return ref, attachErr("attachment upload: no jwt")
 	}
 	if len(data) == 0 {
-		return ref, attachErr("attachment upload: empty prompt")
+		return ref, attachErr("attachment upload: empty data")
 	}
 	client, err := netproxy.HTTPClient(sess.ProxyURL, 2*time.Minute)
 	if err != nil {
-		return ref, attachErr("attachment proxy client: %v", err)
+		return ref, attachErr("attachment proxy client: %s", sanitizeErrorText(err, "", sess.ProxyURL))
+	}
+	ref, err = uploadAttachmentStep1(ctx, client, base, token, ref, data, sess.ProxyURL)
+	if err != nil {
+		return ref, err
 	}
 
-	// 1. Upload the raw bytes. The tenant returns an attachment id and starts
-	// the DLP scan.
+	if ref.ID != "" {
+		if err := waitAttachmentDLP(ctx, client, base, token, ref.ID, sess.ProxyURL); err != nil {
+			return ref, err
+		}
+	}
+	if ref.Path != "" {
+		return ref, nil
+	}
+
+	path, err := deliverAttachment(ctx, client, base, token, threadID, ref.ID, sess.ProxyURL)
+	if err != nil {
+		return ref, err
+	}
+	ref.Path = path
+	return ref, nil
+}
+
+func uploadAttachmentStep1(ctx context.Context, client *http.Client, base, token string, ref attachmentRef, data []byte, proxyURL string) (attachmentRef, error) {
 	q := url.Values{}
-	q.Set("name", name)
-	q.Set("contentType", attachmentMimeType)
+	q.Set("name", ref.Name)
+	q.Set("contentType", ref.MimeType)
 	q.Set("contentLength", strconv.Itoa(len(data)))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		base+"/integration/quick-work/upload-attachment?"+q.Encode(), bytes.NewReader(data))
 	if err != nil {
-		return ref, attachErr("attachment upload request: %v", err)
+		return ref, attachErr("attachment upload request: %s", sanitizeErrorText(err, "", proxyURL))
 	}
 	setAttachmentHeaders(req, token)
 	req.Header.Set("Content-Type", "application/octet-stream")
 	resp, err := client.Do(req)
 	if err != nil {
-		return ref, attachErr("attachment upload: %v", err)
+		return ref, attachErr("attachment upload: %s", sanitizeErrorText(err, "", proxyURL))
 	}
 	body, readErr := readLimited(resp.Body, 1<<20)
 	resp.Body.Close()
 	if readErr != nil {
-		return ref, attachErr("attachment upload read: %v", readErr)
+		return ref, attachErr("attachment upload read: %s", sanitizeErrorText(readErr, "", proxyURL))
 	}
 	if resp.StatusCode >= 400 {
 		return ref, attachErr("attachment upload HTTP %d: %s", resp.StatusCode, snippet(body))
@@ -147,29 +200,145 @@ func uploadPromptAttachment(ctx context.Context, sess *Session, threadID, name s
 	if ref.ID == "" && ref.Path == "" {
 		return ref, attachErr("attachment upload returned no attachment id or path")
 	}
-
-	// 2. Wait for the DLP verdict. WARN requires an interactive acknowledgement
-	// in the desktop app, so it is treated as blocked for an API relay.
-	if ref.ID != "" {
-		if err := waitAttachmentDLP(ctx, client, base, token, ref.ID); err != nil {
-			return ref, err
-		}
-	}
-	if ref.Path != "" {
-		return ref, nil
-	}
-
-	// 3. Bind the attachment to the conversation workspace. Without this path
-	// the model cannot see the file.
-	path, err := deliverAttachment(ctx, client, base, token, threadID, ref.ID)
-	if err != nil {
-		return ref, err
-	}
-	ref.Path = path
 	return ref, nil
 }
 
-func waitAttachmentDLP(ctx context.Context, client *http.Client, base, token, attachmentID string) error {
+func sanitizeURLForError(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "[invalid-url]"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
+func redactSecretsInText(msg string, rawURLs ...string) string {
+	for _, raw := range rawURLs {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		safe := sanitizeURLForError(raw)
+		msg = strings.ReplaceAll(msg, raw, safe)
+		if u, err := url.Parse(raw); err == nil {
+			msg = strings.ReplaceAll(msg, u.Redacted(), safe)
+			if u.User != nil {
+				if pass, ok := u.User.Password(); ok && pass != "" {
+					msg = strings.ReplaceAll(msg, pass, "***")
+				}
+				if user := u.User.Username(); user != "" {
+					msg = strings.ReplaceAll(msg, user+":***@", "")
+				}
+				msg = strings.ReplaceAll(msg, u.User.String()+"@", "")
+			}
+			if u.RawQuery != "" {
+				msg = strings.ReplaceAll(msg, "?"+u.RawQuery, "")
+			}
+		}
+	}
+	return msg
+}
+
+func sanitizeErrorText(err error, rawURL, proxyURL string) string {
+	if err == nil {
+		return ""
+	}
+	return redactSecretsInText(err.Error(), rawURL, proxyURL)
+}
+
+func detectImageMime(data []byte, declaredMime string) (string, bool) {
+	if len(data) == 0 {
+		return "", false
+	}
+	declared := strings.ToLower(strings.TrimSpace(strings.Split(declaredMime, ";")[0]))
+	detected := strings.ToLower(strings.TrimSpace(strings.Split(http.DetectContentType(data), ";")[0]))
+	if strings.HasPrefix(detected, "image/") {
+		return detected, true
+	}
+	if len(data) >= 4 && ((data[0] == 'I' && data[1] == 'I' && data[2] == 42 && data[3] == 0) ||
+		(data[0] == 'M' && data[1] == 'M' && data[2] == 0 && data[3] == 42)) {
+		return "image/tiff", true
+	}
+	if declared == "image/svg+xml" {
+		trimmed := strings.ToLower(strings.TrimSpace(string(data)))
+		if strings.HasPrefix(trimmed, "<svg") || (strings.HasPrefix(trimmed, "<?xml") && strings.Contains(trimmed, "<svg")) {
+			return "image/svg+xml", true
+		}
+	}
+	return "", false
+}
+
+func fetchImageAttachment(ctx context.Context, sess *Session, img ImageInput) (ImageInput, error) {
+	if len(img.Data) > 0 {
+		if len(img.Data) > maxImageAttachmentBytes {
+			return img, fmt.Errorf("%w: image %s exceeds 20MB limit", ErrImageUpload, img.Name)
+		}
+		mimeType, ok := detectImageMime(img.Data, img.MimeType)
+		if !ok {
+			return img, fmt.Errorf("%w: image %s has invalid image bytes", ErrImageUpload, img.Name)
+		}
+		img.MimeType = mimeType
+		return img, nil
+	}
+	if strings.TrimSpace(img.URL) == "" {
+		return img, fmt.Errorf("%w: image %s has no data or url", ErrImageUpload, img.Name)
+	}
+	safeURL := sanitizeURLForError(img.URL)
+	proxyURL := ""
+	if sess != nil {
+		proxyURL = sess.ProxyURL
+	}
+	client, err := netproxy.HTTPClient(proxyURL, 2*time.Minute)
+	if err != nil {
+		return img, fmt.Errorf("%w: image proxy client: %s", ErrImageUpload, sanitizeErrorText(err, img.URL, proxyURL))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, img.URL, nil)
+	if err != nil {
+		return img, fmt.Errorf("%w: image request: %s", ErrImageUpload, sanitizeErrorText(err, img.URL, proxyURL))
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return img, fmt.Errorf("%w: fetch image %s: %s", ErrImageUpload, safeURL, sanitizeErrorText(err, img.URL, proxyURL))
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return img, fmt.Errorf("%w: fetch image %s HTTP %d", ErrImageUpload, safeURL, resp.StatusCode)
+	}
+	data, err := readLimited(resp.Body, maxImageAttachmentBytes+1)
+	if err != nil {
+		return img, fmt.Errorf("%w: read image %s: %s", ErrImageUpload, safeURL, sanitizeErrorText(err, img.URL, proxyURL))
+	}
+	if len(data) == 0 {
+		return img, fmt.Errorf("%w: image %s is empty", ErrImageUpload, safeURL)
+	}
+	if len(data) > maxImageAttachmentBytes {
+		return img, fmt.Errorf("%w: image %s exceeds 20MB limit", ErrImageUpload, img.Name)
+	}
+	headerMime := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]))
+	mimeType, ok := detectImageMime(data, headerMime)
+	if !ok {
+		return img, fmt.Errorf("%w: remote resource %s is not a valid image (%q)", ErrImageUpload, safeURL, headerMime)
+	}
+	img.Data = data
+	img.MimeType = mimeType
+	ext := extForImageMime(mimeType)
+	if img.Name == "" {
+		img.Name = "image" + ext
+	} else if !validImageExts[strings.ToLower(path.Ext(img.Name))] {
+		img.Name = strings.TrimSuffix(img.Name, ".") + ext
+	} else if !urlHasValidImageExt(img.URL) && strings.HasPrefix(img.Name, "image-") {
+		img.Name = strings.TrimSuffix(img.Name, path.Ext(img.Name)) + ext
+	}
+	return img, nil
+}
+
+func waitAttachmentDLP(ctx context.Context, client *http.Client, base, token, attachmentID, proxyURL string) error {
 	query := "/integration/quick-work/attachment-dlp-status?attachmentId=" + url.QueryEscape(attachmentID)
 	for attempt := range attachmentPollAttempts {
 		if attempt > 0 {
@@ -181,17 +350,17 @@ func waitAttachmentDLP(ctx context.Context, client *http.Client, base, token, at
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+query, nil)
 		if err != nil {
-			return attachErr("attachment DLP request: %v", err)
+			return attachErr("attachment DLP request: %s", sanitizeErrorText(err, "", proxyURL))
 		}
 		setAttachmentHeaders(req, token)
 		resp, err := client.Do(req)
 		if err != nil {
-			return attachErr("attachment DLP: %v", err)
+			return attachErr("attachment DLP: %s", sanitizeErrorText(err, "", proxyURL))
 		}
 		body, readErr := readLimited(resp.Body, 1<<20)
 		resp.Body.Close()
 		if readErr != nil {
-			return attachErr("attachment DLP read: %v", readErr)
+			return attachErr("attachment DLP read: %s", sanitizeErrorText(readErr, "", proxyURL))
 		}
 		if resp.StatusCode >= 400 {
 			return attachErr("attachment DLP HTTP %d: %s", resp.StatusCode, snippet(body))
@@ -224,7 +393,7 @@ func waitAttachmentDLP(ctx context.Context, client *http.Client, base, token, at
 	return attachErr("attachment DLP scan did not settle")
 }
 
-func deliverAttachment(ctx context.Context, client *http.Client, base, token, threadID, attachmentID string) (string, error) {
+func deliverAttachment(ctx context.Context, client *http.Client, base, token, threadID, attachmentID, proxyURL string) (string, error) {
 	// The envelope's body is the already-decoded JSON document: the DataPlane
 	// deserializes invokeAgent verbatim (buildInvokeAgentEnvelope in the desktop
 	// main process parses the renderer's body string before sending it).
@@ -243,18 +412,18 @@ func deliverAttachment(ctx context.Context, client *http.Client, base, token, th
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		base+"/integration/quick-work/qbs-event", bytes.NewReader(raw))
 	if err != nil {
-		return "", attachErr("attachment deliver request: %v", err)
+		return "", attachErr("attachment deliver request: %s", sanitizeErrorText(err, "", proxyURL))
 	}
 	setAttachmentHeaders(req, token)
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", attachErr("attachment deliver: %v", err)
+		return "", attachErr("attachment deliver: %s", sanitizeErrorText(err, "", proxyURL))
 	}
 	body, readErr := readLimited(resp.Body, 2<<20)
 	resp.Body.Close()
 	if readErr != nil {
-		return "", attachErr("attachment deliver read: %v", readErr)
+		return "", attachErr("attachment deliver read: %s", sanitizeErrorText(readErr, "", proxyURL))
 	}
 	if resp.StatusCode >= 400 {
 		return "", attachErr("attachment deliver HTTP %d: %s", resp.StatusCode, snippet(body))
