@@ -148,6 +148,7 @@ export function OAuthWizardDrawer({
       }}
     >
       <div className="drawer-panel" onClick={(e) => e.stopPropagation()}>
+        <div className="sheet-handle" aria-hidden="true" />
         <div className="panel-header">
           <h2 className="panel-title">OAuth 新增账号向导</h2>
           <button type="button" className="btn btn-sm" onClick={on_close} disabled={loading}>

@@ -330,7 +330,7 @@ export function AccountsPanel({ on_unauthorized }: AccountsPanelProps) {
             管理上游 QuickWork OAuth 账号池、令牌刷新状态与最近错误信息。
           </p>
         </div>
-        <div className="header-actions">
+        <div className="header-actions header-actions-grid">
           <button
             type="button"
             className="btn"
@@ -349,7 +349,7 @@ export function AccountsPanel({ on_unauthorized }: AccountsPanelProps) {
           </button>
           <button
             type="button"
-            className="btn btn-primary"
+            className="btn btn-primary btn-main-action"
             onClick={() => set_drawer_open(true)}
           >
             新增 OAuth 账号
@@ -371,7 +371,7 @@ export function AccountsPanel({ on_unauthorized }: AccountsPanelProps) {
         </div>
       ) : null}
 
-      <section className="metrics-bar" aria-label="账号状态统计">
+      <section className="metrics-bar metrics-scroll" aria-label="账号状态统计">
         <div className="metric-cell">
           <div className="metric-label">账号总数</div>
           <div className="metric-value">{accounts.length}</div>
@@ -394,11 +394,13 @@ export function AccountsPanel({ on_unauthorized }: AccountsPanelProps) {
         </div>
       </section>
 
-      <section className="surface-panel">
+      <section className="surface-panel panel-list-host">
         <div className="toolbar">
-          <div className="filter-tabs">
+          <div className="filter-tabs" role="tablist" aria-label="账号状态筛选">
             <button
               type="button"
+              role="tab"
+              aria-selected={filter === 'all'}
               className={filter === 'all' ? 'filter-tab filter-tab-active' : 'filter-tab'}
               onClick={() => set_filter('all')}
             >
@@ -406,6 +408,8 @@ export function AccountsPanel({ on_unauthorized }: AccountsPanelProps) {
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={filter === 'healthy'}
               className={filter === 'healthy' ? 'filter-tab filter-tab-active' : 'filter-tab'}
               onClick={() => set_filter('healthy')}
             >
@@ -413,6 +417,8 @@ export function AccountsPanel({ on_unauthorized }: AccountsPanelProps) {
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={filter === 'expiring'}
               className={filter === 'expiring' ? 'filter-tab filter-tab-active' : 'filter-tab'}
               onClick={() => set_filter('expiring')}
             >
@@ -420,6 +426,8 @@ export function AccountsPanel({ on_unauthorized }: AccountsPanelProps) {
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={filter === 'expired'}
               className={filter === 'expired' ? 'filter-tab filter-tab-active' : 'filter-tab'}
               onClick={() => set_filter('expired')}
             >
@@ -427,6 +435,8 @@ export function AccountsPanel({ on_unauthorized }: AccountsPanelProps) {
             </button>
             <button
               type="button"
+              role="tab"
+              aria-selected={filter === 'disabled'}
               className={filter === 'disabled' ? 'filter-tab filter-tab-active' : 'filter-tab'}
               onClick={() => set_filter('disabled')}
             >
@@ -452,7 +462,7 @@ export function AccountsPanel({ on_unauthorized }: AccountsPanelProps) {
           </div>
         ) : (
           <div className="table-wrap">
-            <table className="data-table">
+            <table className="data-table account-table">
               <thead>
                 <tr>
                   <th>账号与来源</th>

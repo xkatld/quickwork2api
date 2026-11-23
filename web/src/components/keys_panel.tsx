@@ -161,8 +161,12 @@ export function KeysPanel({ on_unauthorized }: KeysPanelProps) {
             查看静态配置文件脱敏密钥，签发并管理可动态启停的客户端访问密钥。
           </p>
         </div>
-        <div className="header-actions">
-          <button type="button" className="btn btn-primary" onClick={() => set_modal_open(true)}>
+        <div className="header-actions header-actions-single">
+          <button
+            type="button"
+            className="btn btn-primary btn-main-action"
+            onClick={() => set_modal_open(true)}
+          >
             新建 API Key
           </button>
         </div>
@@ -193,7 +197,7 @@ export function KeysPanel({ on_unauthorized }: KeysPanelProps) {
           )}
         </section>
 
-        <section className="surface-panel">
+        <section className="surface-panel panel-list-host">
           <div className="panel-header">
             <h2 className="section-title" style={{ margin: 0 }}>
               动态签发密钥 {dynamic_keys.length}
@@ -206,7 +210,7 @@ export function KeysPanel({ on_unauthorized }: KeysPanelProps) {
             <div className="empty-state">暂无动态密钥，点击右上角新建 API Key。</div>
           ) : (
             <div className="table-wrap">
-              <table className="data-table">
+              <table className="data-table key-table">
                 <thead>
                   <tr>
                     <th>名称与前缀</th>

@@ -36,10 +36,11 @@ export const AccountRow = memo(function AccountRow({
   const state = derive_account_state(account, now_sec)
   const is_busy = busy_id === account.id
   const bound_proxy = account.proxy_id > 0 ? proxy_map.get(account.proxy_id) : undefined
+  const is_bound = account.proxy_id > 0
   const proxy_tag_text =
     account.proxy_label ||
     (bound_proxy ? bound_proxy.name || bound_proxy.masked_url : '') ||
-    (account.proxy_id > 0 ? `代理 #${account.proxy_id}` : '直连')
+    (is_bound ? `代理 #${account.proxy_id}` : '直连')
 
   const badge_class =
     state === 'healthy'
@@ -60,22 +61,30 @@ export const AccountRow = memo(function AccountRow({
           : '已禁用'
 
   return (
-    <tr className="list-row">
-      <td data-label="账号与来源">
-        <div className="row-primary">{account.email || account.display_name || `账号 #${account.id}`}</div>
+    <tr className="list-row account-card-row">
+      <td className="cell-identity" data-label="账号与来源">
+        <div className="identity-head">
+          <div className="row-primary">{account.email || account.display_name || `账号 #${account.id}`}</div>
+          <span className={`${badge_class} mobile-only-badge`}>
+            <span className="status-dot" />
+            {badge_label}
+          </span>
+        </div>
         <div className="row-sub">
           {format_provider_label(account.provider)} / {format_stage_label(account.build_stage)} /{' '}
           {format_region_label(account.region)}
         </div>
-        <div>
-          <span className="proxy-tag">家宽: {proxy_tag_text}</span>
+        <div className="proxy-tag-wrap">
+          <span className={is_bound ? 'proxy-tag proxy-tag-bound' : 'proxy-tag proxy-tag-direct'}>
+            家宽出口: {proxy_tag_text}
+          </span>
         </div>
         {account.last_error ? (
           <div className="inline-error">最近错误: {account.last_error}</div>
         ) : null}
       </td>
-      <td data-label="家宽代理">
-        <div className="cell-value">
+      <td className="cell-proxy" data-label="家宽代理">
+        <div className="cell-value cell-value-full">
           <select
             className="select proxy-select"
             aria-label="绑定家宽代理"
@@ -93,24 +102,27 @@ export const AccountRow = memo(function AccountRow({
           </select>
         </div>
       </td>
-      <td data-label="状态">
-        <span className={badge_class}>{badge_label}</span>
+      <td className="cell-status" data-label="状态">
+        <span className={badge_class}>
+          <span className="status-dot" />
+          {badge_label}
+        </span>
       </td>
-      <td className="mono" data-label="令牌有效期">
+      <td className="mono cell-meta-left" data-label="令牌有效期">
         <div className="cell-value">
           <div>{format_expiry_remaining(account.expires_at, now_sec)}</div>
           <div className="row-sub">{format_timestamp(account.expires_at)}</div>
         </div>
       </td>
-      <td className="mono" data-label="调用统计">
+      <td className="mono cell-meta-right" data-label="调用统计">
         <div className="cell-value">
           <div>{account.use_count} 次</div>
           <div className="row-sub">{format_timestamp(account.last_used_at)}</div>
         </div>
       </td>
-      <td data-label="操作">
+      <td className="cell-actions" data-label="操作">
         {confirming_delete ? (
-          <div className="row-actions">
+          <div className="row-actions row-actions-2">
             <button
               type="button"
               className="btn btn-danger btn-sm"
@@ -132,7 +144,7 @@ export const AccountRow = memo(function AccountRow({
             </button>
           </div>
         ) : (
-          <div className="row-actions">
+          <div className="row-actions row-actions-3">
             <button
               type="button"
               className="btn btn-sm"

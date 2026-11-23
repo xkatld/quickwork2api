@@ -103,8 +103,8 @@ export function OverviewPanel({ on_unauthorized }: OverviewPanelProps) {
 
       <div className="section-stack">
         <section className="surface-panel panel-section">
-          <h2 className="section-title">运行参数与会话策略</h2>
-          <p className="section-desc">以下参数只读来自当前服务配置，修改请编辑 config.json。</p>
+          <h2 className="section-title">服务与代理隔离</h2>
+          <p className="section-desc">以下运行参数只读来自当前服务配置，修改请编辑 config.json。</p>
 
           <div className="kv-grid">
             <div className="kv-item">
@@ -120,8 +120,55 @@ export function OverviewPanel({ on_unauthorized }: OverviewPanelProps) {
               <div className="kv-value mono">{data.default_model || '-'}</div>
             </div>
             <div className="kv-item">
+              <div className="kv-label">请求超时</div>
+              <div className="kv-value mono">{data.request_timeout || '-'}</div>
+            </div>
+            <div className="kv-item">
+              <div className="kv-label">最大重试次数</div>
+              <div className="kv-value mono">{data.max_attempts || 1}</div>
+            </div>
+            <div className="kv-item">
+              <div className="kv-label">严格家宽隔离</div>
+              <div className="kv-value">
+                <span className={data.proxy_strict_isolation ? 'status-badge badge-healthy' : 'status-badge badge-disabled'}>
+                  <span className="status-dot" />
+                  {data.proxy_strict_isolation ? '已开启' : '未开启'}
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section className="surface-panel panel-section">
+          <h2 className="section-title">自动续期与会话策略</h2>
+          <p className="section-desc">控制 OAuth 令牌后台保活频率与多轮会话粘性策略。</p>
+
+          <div className="kv-grid">
+            <div className="kv-item">
+              <div className="kv-label">后台自动续期</div>
+              <div className="kv-value">
+                <span className={data.auto_refresh_enabled ? 'status-badge badge-healthy' : 'status-badge badge-disabled'}>
+                  <span className="status-dot" />
+                  {data.auto_refresh_enabled ? '已开启' : '未开启'}
+                </span>
+              </div>
+            </div>
+            <div className="kv-item">
+              <div className="kv-label">续期巡检间隔</div>
+              <div className="kv-value mono">{data.auto_refresh_interval || '-'}</div>
+            </div>
+            <div className="kv-item">
+              <div className="kv-label">提前刷新窗口</div>
+              <div className="kv-value mono">{data.refresh_before || '-'}</div>
+            </div>
+            <div className="kv-item">
               <div className="kv-label">会话复用</div>
-              <div className="kv-value">{data.session_reuse ? '已开启' : '未开启'}</div>
+              <div className="kv-value">
+                <span className={data.session_reuse ? 'status-badge badge-healthy' : 'status-badge badge-disabled'}>
+                  <span className="status-dot" />
+                  {data.session_reuse ? '已开启' : '未开启'}
+                </span>
+              </div>
             </div>
             <div className="kv-item">
               <div className="kv-label">会话 TTL</div>
@@ -132,39 +179,15 @@ export function OverviewPanel({ on_unauthorized }: OverviewPanelProps) {
               <div className="kv-value">{data.keep_sessions ? '是' : '否'}</div>
             </div>
             <div className="kv-item">
-              <div className="kv-label">请求超时</div>
-              <div className="kv-value mono">{data.request_timeout || '-'}</div>
-            </div>
-            <div className="kv-item">
-              <div className="kv-label">提前刷新窗口</div>
-              <div className="kv-value mono">{data.refresh_before || '-'}</div>
-            </div>
-            <div className="kv-item">
-              <div className="kv-label">最大重试次数</div>
-              <div className="kv-value mono">{data.max_attempts || 1}</div>
-            </div>
-            <div className="kv-item">
-              <div className="kv-label">后台自动续期</div>
-              <div className="kv-value">{data.auto_refresh_enabled ? '已开启' : '未开启'}</div>
-            </div>
-            <div className="kv-item">
-              <div className="kv-label">续期巡检间隔</div>
-              <div className="kv-value mono">{data.auto_refresh_interval || '-'}</div>
-            </div>
-            <div className="kv-item">
               <div className="kv-label">收尾等待时长</div>
               <div className="kv-value mono">{data.complete_grace || '-'}</div>
-            </div>
-            <div className="kv-item">
-              <div className="kv-label">严格家宽隔离</div>
-              <div className="kv-value">{data.proxy_strict_isolation ? '已开启' : '未开启'}</div>
             </div>
           </div>
         </section>
 
         <section className="surface-panel panel-section">
           <h2 className="section-title">可用模型列表</h2>
-          <p className="section-desc">绿色边框标记为默认回退模型。</p>
+          <p className="section-desc">翡翠青边框标记为默认回退模型。</p>
           {data.models.length === 0 ? (
             <div className="row-sub">未配置显式模型列表。</div>
           ) : (
@@ -184,7 +207,7 @@ export function OverviewPanel({ on_unauthorized }: OverviewPanelProps) {
         </section>
 
         <section className="surface-panel panel-section">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+          <div className="section-head-row" style={{ marginBottom: 10 }}>
             <h2 className="section-title" style={{ margin: 0 }}>
               cURL 调用示例
             </h2>
@@ -202,7 +225,7 @@ export function OverviewPanel({ on_unauthorized }: OverviewPanelProps) {
         </section>
 
         <section className="surface-panel panel-section">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+          <div className="section-head-row" style={{ marginBottom: 10 }}>
             <h2 className="section-title" style={{ margin: 0 }}>
               Python OpenAI SDK 示例
             </h2>

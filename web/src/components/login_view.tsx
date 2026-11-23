@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react'
 import { ApiError, login_admin, setup_admin } from '../api_client'
+import { BrandLogoIcon } from './nav_icons'
 
 interface LoginViewProps {
   initialized: boolean
@@ -48,8 +49,15 @@ export function LoginView({ initialized, on_authenticated }: LoginViewProps) {
   return (
     <main className="login-stage">
       <section className="login-card">
+        <div className="login-brand">
+          <BrandLogoIcon size={30} />
+          <div>
+            <div className="login-brand-name">QuickWork 2API</div>
+            <div className="login-brand-tag">管理控制台</div>
+          </div>
+        </div>
         <h1 className="page-title">
-          {initialized ? '登录 QuickWork 管理控制台' : '初始化管理员账号'}
+          {initialized ? '管理员身份验证' : '初始化管理员账号'}
         </h1>
         <p className="page-desc">
           {initialized
@@ -112,7 +120,7 @@ export function LoginView({ initialized, on_authenticated }: LoginViewProps) {
           <button
             type="submit"
             className="btn btn-primary"
-            style={{ width: '100%', marginTop: 6 }}
+            style={{ width: '100%', marginTop: 8, minHeight: 42 }}
             disabled={submitting}
           >
             {submitting ? '正在提交...' : initialized ? '登录控制台' : '创建管理员并进入'}

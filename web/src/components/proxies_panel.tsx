@@ -10,6 +10,7 @@ import {
 } from '../api_client'
 import { format_proxy_latency, format_relative_time } from '../format_utils'
 import type { ProxyBatchImportResult, ProxyItem } from '../types'
+import { ImportIcon } from './nav_icons'
 
 interface ProxiesPanelProps {
   on_unauthorized: () => void
@@ -24,6 +25,25 @@ interface ProxyRowProps {
   on_delete: (id: number) => void
 }
 
+function get_latency_badge_class(latency_ms: number, last_tested_at: number, last_error: string): string {
+  if (last_error && latency_ms <= 0) {
+    return 'latency-badge latency-danger'
+  }
+  if (latency_ms > 0) {
+    if (latency_ms <= 300) {
+      return 'latency-badge latency-fast'
+    }
+    if (latency_ms <= 800) {
+      return 'latency-badge latency-warn'
+    }
+    return 'latency-badge latency-danger'
+  }
+  if (!last_tested_at || last_tested_at <= 0) {
+    return 'latency-badge latency-idle'
+  }
+  return 'latency-badge latency-fast'
+}
+
 const ProxyRow = memo(function ProxyRow({
   proxy,
   now_sec,
@@ -35,33 +55,53 @@ const ProxyRow = memo(function ProxyRow({
   const [confirming_delete, set_confirming_delete] = useState(false)
   const is_busy = busy_id === proxy.id
   const has_error = Boolean(proxy.last_error)
+  const latency_class = get_latency_badge_class(
+    proxy.last_latency_ms,
+    proxy.last_checked_at,
+    proxy.last_error
+  )
 
   return (
-    <tr className="list-row">
-      <td data-label="代理节点">
-        <div className="row-primary">{proxy.name || `代理 #${proxy.id}`}</div>
+    <tr className="list-row proxy-card-row">
+      <td className="cell-identity" data-label="代理节点">
+        <div className="identity-head">
+          <div className="row-primary">{proxy.name || `代理 #${proxy.id}`}</div>
+          <span
+            className={
+              (proxy.enabled ? 'status-badge badge-healthy' : 'status-badge badge-disabled') +
+              ' mobile-only-badge'
+            }
+          >
+            <span className="status-dot" />
+            {proxy.enabled ? '已启用' : '已禁用'}
+          </span>
+        </div>
         <div className="row-sub mono">{proxy.masked_url || '-'}</div>
         {has_error ? <div className="inline-error">最近报错: {proxy.last_error}</div> : null}
       </td>
-      <td data-label="启用状态">
+      <td className="cell-status" data-label="启用状态">
         <span className={proxy.enabled ? 'status-badge badge-healthy' : 'status-badge badge-disabled'}>
+          <span className="status-dot" />
           {proxy.enabled ? '已启用' : '已禁用'}
         </span>
       </td>
-      <td className="mono" data-label="绑定账号数">
-        {proxy.bound_count} 个
-      </td>
-      <td className="mono" data-label="测速延迟">
+      <td className="mono cell-meta-left" data-label="绑定账号数">
         <div className="cell-value">
-          <div className={has_error && proxy.last_latency_ms <= 0 ? 'metric-danger' : ''}>
-            {format_proxy_latency(proxy.last_latency_ms, proxy.last_checked_at, proxy.last_error)}
-          </div>
-          <div className="row-sub">{format_relative_time(proxy.last_checked_at, now_sec)}</div>
+          <div className="row-primary">{proxy.bound_count} 个</div>
+          <div className="row-sub">已绑定账号</div>
         </div>
       </td>
-      <td data-label="操作">
+      <td className="mono cell-meta-right" data-label="测速延迟">
+        <div className="cell-value">
+          <span className={latency_class}>
+            {format_proxy_latency(proxy.last_latency_ms, proxy.last_checked_at, proxy.last_error)}
+          </span>
+          <div className="row-sub">检查于 {format_relative_time(proxy.last_checked_at, now_sec)}</div>
+        </div>
+      </td>
+      <td className="cell-actions" data-label="操作">
         {confirming_delete ? (
-          <div className="row-actions">
+          <div className="row-actions row-actions-2">
             <button
               type="button"
               className="btn btn-danger btn-sm"
@@ -83,7 +123,7 @@ const ProxyRow = memo(function ProxyRow({
             </button>
           </div>
         ) : (
-          <div className="row-actions">
+          <div className="row-actions row-actions-3">
             <button
               type="button"
               className="btn btn-sm"
@@ -122,6 +162,7 @@ export function ProxiesPanel({ on_unauthorized }: ProxiesPanelProps) {
   const [testing_all, set_testing_all] = useState(false)
   const [assigning, set_assigning] = useState(false)
   const [importing, set_importing] = useState(false)
+  const [import_open, set_import_open] = useState<boolean | null>(null)
   const [import_text, set_import_text] = useState('')
   const [import_result, set_import_result] = useState<ProxyBatchImportResult | null>(null)
   const [feedback, set_feedback] = useState<{ kind: 'error' | 'success' | 'warn'; text: string } | null>(null)
@@ -174,6 +215,8 @@ export function ProxiesPanel({ on_unauthorized }: ProxiesPanelProps) {
     }
   }
 
+  const show_import = import_open ?? (!loading && proxies.length === 0)
+
   async function handle_batch_import(event: FormEvent) {
     event.preventDefault()
     if (!import_text.trim()) {
@@ -187,6 +230,11 @@ export function ProxiesPanel({ on_unauthorized }: ProxiesPanelProps) {
       set_import_result(result)
       if (result.imported > 0) {
         set_import_text('')
+      }
+      if (result.failed.length > 0) {
+        set_import_open(true)
+      } else if (result.imported > 0) {
+        set_import_open(false)
       }
       await load_proxies()
       set_feedback({
@@ -372,14 +420,23 @@ export function ProxiesPanel({ on_unauthorized }: ProxiesPanelProps) {
             管理住宅出口代理节点、连通性测速与账号均衡绑定。
           </p>
         </div>
-        <div className="header-actions">
+        <div className="header-actions header-actions-grid">
+          <button
+            type="button"
+            className="btn"
+            aria-expanded={show_import}
+            onClick={() => set_import_open(!show_import)}
+          >
+            <ImportIcon size={15} />
+            <span>{show_import ? '收起导入' : '批量导入'}</span>
+          </button>
           <button
             type="button"
             className="btn"
             disabled={testing_all || loading || proxies.length === 0}
             onClick={handle_test_all}
           >
-            {testing_all ? '正在全部测速...' : '全部测速'}
+            {testing_all ? '正在测速...' : '全部测速'}
           </button>
           <button
             type="button"
@@ -387,15 +444,15 @@ export function ProxiesPanel({ on_unauthorized }: ProxiesPanelProps) {
             disabled={assigning || loading || enabled_count === 0}
             onClick={() => void handle_assign('unassigned')}
           >
-            {assigning ? '正在分配...' : '均衡分配给未绑定账号'}
+            {assigning ? '正在分配...' : '分配未绑定'}
           </button>
           <button
             type="button"
-            className="btn btn-primary"
+            className="btn btn-primary btn-main-action"
             disabled={assigning || loading || enabled_count === 0}
             onClick={() => void handle_assign('all')}
           >
-            全部账号重新均衡分配
+            全部重新均衡分配
           </button>
         </div>
       </header>
@@ -414,7 +471,7 @@ export function ProxiesPanel({ on_unauthorized }: ProxiesPanelProps) {
         </div>
       ) : null}
 
-      <section className="metrics-bar metrics-bar-4" aria-label="代理池统计">
+      <section className="metrics-bar metrics-bar-4 metrics-scroll" aria-label="代理池统计">
         <div className="metric-cell">
           <div className="metric-label">代理总数</div>
           <div className="metric-value">{proxies.length}</div>
@@ -434,55 +491,70 @@ export function ProxiesPanel({ on_unauthorized }: ProxiesPanelProps) {
       </section>
 
       <div className="section-stack">
-        <section className="surface-panel panel-section">
-          <h2 className="section-title">批量导入家宽代理</h2>
-          <p className="section-desc">
-            每行粘贴一条代理，支持 http://user:pass@ip:port、ip:port:user:pass、ip:port、socks5://user:pass@ip:port 格式。
-          </p>
-          <form onSubmit={handle_batch_import}>
-            <div className="form-field">
-              <textarea
-                className="textarea mono"
-                rows={4}
-                value={import_text}
-                onChange={(e) => set_import_text(e.target.value)}
-                placeholder={'http://user:pass@1.2.3.4:8080\n1.2.3.5:8080:user:pass\n1.2.3.6:1080\nsocks5://user:pass@1.2.3.7:1080'}
-                disabled={importing}
-              />
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-              <button type="submit" className="btn btn-primary" disabled={importing}>
-                {importing ? '正在导入...' : '批量导入'}
-              </button>
-              {import_result ? (
-                <span className="row-sub">
-                  导入成功 {import_result.imported} 条 / 重复跳过 {import_result.skipped} 条 / 失败 {import_result.failed.length} 条
-                </span>
+        {show_import ? (
+          <section className="surface-panel panel-section">
+            <div className="section-head-row">
+              <div>
+                <h2 className="section-title">批量导入家宽代理</h2>
+                <p className="section-desc" style={{ marginBottom: 0 }}>
+                  每行粘贴一条代理，支持 http://user:pass@ip:port、ip:port:user:pass、ip:port、socks5://user:pass@ip:port 格式。
+                </p>
+              </div>
+              {proxies.length > 0 ? (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => set_import_open(false)}
+                >
+                  收起
+                </button>
               ) : null}
             </div>
-          </form>
+            <form onSubmit={handle_batch_import} style={{ marginTop: 14 }}>
+              <div className="form-field">
+                <textarea
+                  className="textarea mono"
+                  rows={4}
+                  value={import_text}
+                  onChange={(e) => set_import_text(e.target.value)}
+                  placeholder={'http://user:pass@1.2.3.4:8080\n1.2.3.5:8080:user:pass\n1.2.3.6:1080\nsocks5://user:pass@1.2.3.7:1080'}
+                  disabled={importing}
+                />
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <button type="submit" className="btn btn-primary" disabled={importing}>
+                  {importing ? '正在导入...' : '确认导入'}
+                </button>
+                {import_result ? (
+                  <span className="row-sub">
+                    导入成功 {import_result.imported} 条 / 重复跳过 {import_result.skipped} 条 / 失败 {import_result.failed.length} 条
+                  </span>
+                ) : null}
+              </div>
+            </form>
 
-          {import_result && import_result.failed.length > 0 ? (
-            <div className="import-failures">
-              <div>以下条目导入失败:</div>
-              {import_result.failed.map((item, idx) => (
-                <div key={`${item.line}-${idx}`} className="import-failure-item mono">
-                  {item.line ? `${item.line} : ` : ''}
-                  {item.error}
-                </div>
-              ))}
-            </div>
-          ) : null}
-        </section>
+            {import_result && import_result.failed.length > 0 ? (
+              <div className="import-failures">
+                <div>以下条目导入失败:</div>
+                {import_result.failed.map((item, idx) => (
+                  <div key={`${item.line}-${idx}`} className="import-failure-item mono">
+                    {item.line ? `${item.line} : ` : ''}
+                    {item.error}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </section>
+        ) : null}
 
-        <section className="surface-panel">
+        <section className="surface-panel panel-list-host">
           {loading && proxies.length === 0 ? (
             <div className="empty-state">正在加载家宽代理列表...</div>
           ) : proxies.length === 0 ? (
             <div className="empty-state">暂无家宽代理，请在上方批量导入。</div>
           ) : (
             <div className="table-wrap">
-              <table className="data-table">
+              <table className="data-table proxy-table">
                 <thead>
                   <tr>
                     <th>代理节点</th>

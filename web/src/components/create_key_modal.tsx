@@ -81,6 +81,7 @@ export function CreateKeyModal({
       }}
     >
       <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
+        <div className="sheet-handle" aria-hidden="true" />
         <div className="panel-header">
           <h2 className="panel-title">{plaintext ? '密钥已创建' : '新建 API Key'}</h2>
           <button type="button" className="btn btn-sm" onClick={handle_finish} disabled={submitting}>
@@ -97,7 +98,7 @@ export function CreateKeyModal({
                 明文密钥仅在此处展示一次，关闭后无法再次查看，请立即复制保存。
               </div>
               <div className="code-box">{plaintext}</div>
-              <div style={{ marginTop: 14, display: 'flex', gap: 8 }}>
+              <div className="sheet-actions-row">
                 <button type="button" className="btn btn-primary" onClick={handle_copy}>
                   {copied ? '已复制到剪贴板' : '复制明文密钥'}
                 </button>
@@ -124,7 +125,7 @@ export function CreateKeyModal({
                 />
                 <div className="form-hint">用于区分不同客户端或调用方的使用计数。</div>
               </div>
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+              <div className="sheet-actions-row sheet-actions-end">
                 <button type="button" className="btn" onClick={on_close} disabled={submitting}>
                   取消
                 </button>
