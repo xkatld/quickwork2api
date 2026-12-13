@@ -503,7 +503,9 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 	}
 	var pendingFrames []string
 	debug := debug_from(ctx)
-	first_text := true
+	if debug != nil {
+		debug.timings = streamTimings{}
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -568,6 +570,9 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 			debug.trace(debugEvent{Stage: "first_event", Bytes: len(jsonStr)})
 		}
 		eventCounts[env.Type]++
+		if debug != nil && debug.timings.FirstMS == nil && env.Type != "text_delta" && env.Type != "text_complete" {
+			debug.timings.EventsBeforeText++
+		}
 		switch env.Type {
 		case "message_start", "text_delta", "tool_start":
 			completeDeadline = time.Time{}
@@ -576,12 +581,12 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 		case "text_delta":
 			delta := deltaText(env.Payload)
 			if delta == "" {
+				if debug != nil {
+					debug.timings.EmptyDeltas++
+				}
 				continue
 			}
-			if first_text && hasVisibleText(delta) {
-				debug.trace(debugEvent{Stage: "first_text", Bytes: len(delta)})
-				first_text = false
-			}
+			debug.record_text(delta, false)
 			text.WriteString(delta)
 			if onEvent != nil {
 				if err := onEvent(StreamEvent{Type: "text", Text: delta}); err != nil {
@@ -596,10 +601,7 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 				}
 				_ = json.Unmarshal(env.Payload, &p)
 				if p.Text != "" {
-					if hasVisibleText(p.Text) {
-						debug.trace(debugEvent{Stage: "first_text", Bytes: len(p.Text)})
-						first_text = false
-					}
+					debug.record_text(p.Text, true)
 					text.WriteString(p.Text)
 					if onEvent != nil {
 						if err := onEvent(StreamEvent{Type: "text", Text: p.Text}); err != nil {

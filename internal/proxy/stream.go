@@ -1,15 +1,14 @@
 package proxy
 
 import (
+	"context"
 	"strings"
 	"sync"
 	"time"
 )
 
 type streamBuffer struct {
-	mu      sync.Mutex
-	pending strings.Builder
-	timer   *time.Timer
+	prefix  strings.Builder
 	emit    func(string)
 	started bool
 }
@@ -18,37 +17,38 @@ func (b *streamBuffer) push(delta string) {
 	if delta == "" {
 		return
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.pending.WriteString(delta)
 	if !b.started {
 		if !hasVisibleText(delta) {
+			b.prefix.WriteString(delta)
 			return
 		}
 		b.started = true
-		b.flush_locked()
-		return
+		delta = b.prefix.String() + delta
+		b.prefix.Reset()
 	}
-	if b.pending.Len() >= 512 || strings.Contains(delta, "\n") {
-		b.flush_locked()
-	} else if b.timer == nil {
-		b.timer = time.AfterFunc(16*time.Millisecond, b.flush)
-	}
+	b.emit(delta)
 }
 
-func (b *streamBuffer) flush() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.flush_locked()
-}
-
-func (b *streamBuffer) flush_locked() {
-	if b.timer != nil {
-		b.timer.Stop()
-		b.timer = nil
-	}
-	if b.started && b.pending.Len() > 0 {
-		b.emit(b.pending.String())
-		b.pending.Reset()
-	}
+func wait_heartbeat(ctx context.Context, pulse func()) func() {
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(5 * time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-stop:
+				return
+			case <-tick.C:
+				pulse()
+			}
+		}
+	}()
+	return sync.OnceFunc(func() {
+		close(stop)
+		<-done
+	})
 }

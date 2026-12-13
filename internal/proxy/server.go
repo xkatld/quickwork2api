@@ -237,11 +237,11 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	controller := http.NewResponseController(w)
 	started := false
 	write_failed := false
-	write_data := func(body []byte) {
+	write_frame := func(prefix string, body []byte) {
 		if write_failed || r.Context().Err() != nil {
 			return
 		}
-		_, err := fmt.Fprintf(w, "data: %s\n\n", body)
+		_, err := fmt.Fprintf(w, "%s%s\n\n", prefix, body)
 		if err == nil {
 			err = controller.Flush()
 		}
@@ -250,15 +250,17 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			cancel()
 		}
 	}
+	write_data := func(body []byte) { write_frame("data: ", body) }
 	writeRaw := func(payload map[string]any) {
 		body, _ := json.Marshal(payload)
 		write_data(body)
 	}
-	ensureStarted := func() {
-		if started {
+	committed := false
+	commit := func() {
+		if committed {
 			return
 		}
-		started = true
+		committed = true
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache, no-transform")
 		w.Header().Set("Connection", "keep-alive")
@@ -267,6 +269,26 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Thread-Id", threadID)
 		}
 		w.WriteHeader(http.StatusOK)
+	}
+	stop_waiting := func() {}
+	if req.Stream {
+		stop_waiting = wait_heartbeat(ctx, func() {
+			if debug != nil {
+				_ = debug.event("heartbeat", []byte("{}"))
+				return
+			}
+			commit()
+			write_frame(": ", []byte("keep-alive"))
+		})
+		defer stop_waiting()
+	}
+	ensureStarted := func() {
+		if started {
+			return
+		}
+		stop_waiting()
+		started = true
+		commit()
 		writeRaw(map[string]any{
 			"id":      id,
 			"object":  "chat.completion.chunk",
@@ -312,7 +334,12 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		var emit EventFunc
 		var buffer streamBuffer
 		if req.Stream {
-			buffer.emit = func(delta string) { writeChunk(map[string]any{"content": delta}, nil) }
+			buffer.emit = func(delta string) {
+				writeChunk(map[string]any{"content": delta}, nil)
+				if debug != nil && !write_failed {
+					debug.record_sent(len(delta))
+				}
+			}
 			stream_filter = newStreamToolFilter()
 			emit = func(ev StreamEvent) error {
 				if ev.Type == "text" {
@@ -323,11 +350,8 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 		var attempt_err error
 		res, attempt_err = s.upstream.Chat(ctx, sess, in, emit)
-		if req.Stream {
-			if attempt_err == nil {
-				buffer.push(stream_filter.flush())
-			}
-			buffer.flush()
+		if req.Stream && attempt_err == nil {
+			buffer.push(stream_filter.flush())
 		}
 		if attempt_err != nil {
 			return started, attempt_err
@@ -352,10 +376,11 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return started, nil
 	}
 	usedAccount, attempts, lastErr := s.run_chat(ctx, id, pinned, &in, resetToFullSession, run)
+	stop_waiting()
 	if lastErr != nil {
 		debug.problem("failed", attempts, lastErr, STOP)
 		conv.reset()
-		if !started {
+		if !committed {
 			status, code := chat_error_status(lastErr)
 			logChatDone(id, startedAt, in, usedAccount, attempts, "failed", "", res.Usage, 0, lastErr)
 			writeOpenAIError(w, status, code, lastErr.Error())

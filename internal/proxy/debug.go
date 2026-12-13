@@ -29,6 +29,23 @@ type debugEvent struct {
 	Count     int    `json:"count,omitempty"`
 }
 
+type timingSample struct {
+	MS    int64 `json:"ms"`
+	Bytes int   `json:"bytes"`
+}
+
+type streamTimings struct {
+	Source           []timingSample `json:"upstream"`
+	Sent             []timingSample `json:"sent"`
+	SourceCount      int            `json:"upstream_count"`
+	SentCount        int            `json:"sent_count"`
+	EventsBeforeText int            `json:"events_before_text"`
+	EmptyDeltas      int            `json:"empty_deltas"`
+	CompleteOnly     bool           `json:"complete_only"`
+	FirstMS          *int64         `json:"first_ms"`
+	LastMS           int64          `json:"last_ms"`
+}
+
 type debugWriter struct {
 	mu         sync.Mutex
 	out        http.ResponseWriter
@@ -42,6 +59,33 @@ type debugWriter struct {
 	failed     bool
 	count      int
 	size       int
+	timings    streamTimings
+}
+
+func (d *debugWriter) record_text(delta string, complete bool) {
+	if d == nil {
+		return
+	}
+	ms := time.Since(d.start).Milliseconds()
+	t := &d.timings
+	if t.FirstMS == nil && hasVisibleText(delta) {
+		t.FirstMS = &ms
+		t.CompleteOnly = complete
+		d.trace(debugEvent{Stage: "first_text", Bytes: len(delta)})
+	}
+	t.LastMS = ms
+	t.SourceCount++
+	if len(t.Source) < 256 {
+		t.Source = append(t.Source, timingSample{MS: ms, Bytes: len(delta)})
+	}
+}
+
+func (d *debugWriter) record_sent(size int) {
+	t := &d.timings
+	t.SentCount++
+	if len(t.Sent) < 256 {
+		t.Sent = append(t.Sent, timingSample{MS: time.Since(d.start).Milliseconds(), Bytes: size})
+	}
 }
 
 func debug_from(ctx context.Context) *debugWriter {
@@ -117,7 +161,7 @@ func (s *Server) debug_chat(w http.ResponseWriter, r *http.Request) {
 	if !d.failed {
 		d.trace(debugEvent{Stage: "complete", Status: d.status, Bytes: d.size, Count: d.count})
 	}
-	data, _ := json.Marshal(map[string]any{"request_id": d.id, "status": d.status, "ms": time.Since(d.start).Milliseconds()})
+	data, _ := json.Marshal(map[string]any{"request_id": d.id, "status": d.status, "ms": time.Since(d.start).Milliseconds(), "timings": d.timings})
 	_ = d.event("end", data)
 }
 

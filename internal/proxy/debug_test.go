@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,37 +18,42 @@ import (
 )
 
 func TestStreamBuffer(t *testing.T) {
+	var parts []string
+	b := streamBuffer{emit: func(s string) { parts = append(parts, s) }}
+	b.push(" ")
+	if len(parts) != 0 {
+		t.Fatal(parts)
+	}
+	for i, delta := range []string{"首", "字", "返回", "\n", "尾部"} {
+		b.push(delta)
+		if len(parts) != i+1 {
+			t.Fatal("分片未即时发出", parts)
+		}
+	}
+	if strings.Join(parts, "") != " 首字返回\n尾部" {
+		t.Fatal(parts)
+	}
+}
+
+func TestWaitingHeartbeat(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		parts := make(chan string, 8)
-		b := streamBuffer{emit: func(s string) { parts <- s }}
-		b.push(" ")
-		b.push("首")
-		b.push("字")
-		b.push("返回")
-		if len(parts) != 1 || <-parts != " 首" {
-			t.Fatal("首字未及时发出")
-		}
-		time.Sleep(17 * time.Millisecond)
+		pulses := make(chan struct{}, 8)
+		stop := wait_heartbeat(t.Context(), func() { pulses <- struct{}{} })
+		time.Sleep(11 * time.Second)
 		synctest.Wait()
-		if len(parts) != 1 || <-parts != "字返回" {
-			t.Fatal("合并分片未及时发出")
-		}
-		b.push("换")
-		b.push("行\n")
-		if len(parts) != 1 || <-parts != "换行\n" {
-			t.Fatal("换行未立即发出")
-		}
-		b.push("尾部")
-		b.flush()
-		time.Sleep(time.Second)
+		stop()
+		stop()
+		time.Sleep(11 * time.Second)
 		synctest.Wait()
-		if len(parts) != 1 || <-parts != "尾部" {
-			t.Fatal("尾部丢失或重复")
+		if len(pulses) != 2 {
+			t.Fatal("保活次数错误", len(pulses))
 		}
 	})
 }
 
 func TestDebugChat(t *testing.T) {
+	ack := make(chan struct{})
+	stop := make(chan struct{})
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
@@ -64,6 +70,23 @@ func TestDebugChat(t *testing.T) {
 			raw, ok := decodeMockClientFrame(frame)
 			if !ok || !strings.Contains(raw, `"type":"user_message"`) {
 				continue
+			}
+			if strings.Contains(raw, "gate_stream") {
+				for _, part := range []string{"第一段", "第二段"} {
+					if err := conn.WriteJSON(map[string]string{"type": "text_delta", "payload": part}); err != nil {
+						return
+					}
+					select {
+					case <-ack:
+					case <-stop:
+						return
+					case <-time.After(3 * time.Second):
+						t.Error("客户端在上游结束前没有收到正文")
+						return
+					}
+				}
+				_ = conn.WriteJSON(map[string]string{"type": "turn_completed"})
+				return
 			}
 			if strings.Contains(raw, "fail_test") {
 				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"turn_aborted","message":"PRIVATE_DETAIL"}`))
@@ -101,6 +124,53 @@ func TestDebugChat(t *testing.T) {
 		t.Fatal(setup.Status)
 	}
 	cookie := setup.Cookies()[0]
+	defer close(stop)
+	for _, path := range []string{"/admin/api/debug/chat", "/v1/chat/completions"} {
+		t.Run(path, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, host.URL+path, strings.NewReader(`{"stream":true,"messages":[{"role":"user","content":"gate_stream"}]}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer test-key")
+			req.Header.Set("X-Requested-With", "fetch")
+			req.AddCookie(cookie)
+			res, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			if !strings.HasPrefix(res.Header.Get("Content-Type"), "text/event-stream") {
+				t.Fatal(res.Status)
+			}
+			parts := []string{"第一段", "第二段"}
+			scanner := bufio.NewScanner(res.Body)
+			var done int
+			for scanner.Scan() {
+				line := scanner.Text()
+				if line == "data: [DONE]" {
+					done++
+				}
+				if !strings.Contains(line, `"content":`) {
+					continue
+				}
+				if len(parts) == 0 || !strings.Contains(line, parts[0]) || done > 0 {
+					t.Fatal(line)
+				}
+				parts = parts[1:]
+				select {
+				case ack <- struct{}{}:
+				case <-time.After(time.Second):
+					t.Fatal("分片确认超时")
+				}
+			}
+			if scanner.Err() != nil || len(parts) > 0 || done != 1 {
+				t.Fatalf("未完整接收 %v %v %d", scanner.Err(), parts, done)
+			}
+		})
+	}
+	if len(srv.sessions.entries) != 1 {
+		t.Fatal("调试会话污染了普通请求缓存")
+	}
 	for _, tc := range []struct {
 		name                      string
 		login, csrf, auth, stream bool
@@ -164,12 +234,15 @@ func TestDebugChat(t *testing.T) {
 					t.Fatal(out)
 				}
 			}
+			if tc.stream && (!strings.Contains(out, `"upstream_count":2`) || !strings.Contains(out, `"sent_count":2`)) {
+				t.Fatal(out)
+			}
 			if strings.Contains(out, "[DONE]") != tc.stream {
 				t.Fatal(out)
 			}
 		})
 	}
-	if len(srv.sessions.entries) != 0 {
+	if len(srv.sessions.entries) != 1 {
 		t.Fatal("debug session cached")
 	}
 }

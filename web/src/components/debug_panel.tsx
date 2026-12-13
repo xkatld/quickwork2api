@@ -123,6 +123,10 @@ function DebugResponse({ run }: { run: DebugRun | null }) {
   const follow = useRef(true)
   const answer = run?.answer
   const usage = run?.usage
+  const timings = run?.timings
+  const span = run?.client_first_text_ms != null && run.client_last_text_ms != null
+    ? run.client_last_text_ms - run.client_first_text_ms : undefined
+  const waiting = run?.heartbeats ? `等待上游正文，已收到 ${run.heartbeats} 次保活` : '等待首字...'
   const total = usage?.total_tokens ?? (usage?.prompt_tokens != null && usage.completion_tokens != null
     ? usage.prompt_tokens + usage.completion_tokens : '—')
 
@@ -146,14 +150,18 @@ function DebugResponse({ run }: { run: DebugRun | null }) {
       <div className="debug-answer" ref={answer_box} tabIndex={0} onScroll={({ currentTarget: box }) => {
         follow.current = box.scrollHeight - box.scrollTop - box.clientHeight < 32
       }}>
-        {answer || <span className="debug-note">{!run ? '等待测试请求' : run.state === 'running' ? '等待首字...' : '未收到文本回答'}</span>}
+        {answer || <span className="debug-note">{!run ? '等待测试请求' : run.state === 'running' ? waiting : '未收到文本回答'}</span>}
       </div>
       <dl className="debug-stats tabular">
-        <div><dt>首字耗时</dt><dd>{duration(run?.first_text_ms)}</dd></div>
-        <div><dt>总耗时</dt><dd>{duration(run?.total_ms)}</dd></div>
-        <div><dt>分片</dt><dd>{run?.chunks ?? '—'}</dd></div>
+        <div><dt>浏览器首字</dt><dd>{duration(run?.client_first_text_ms)}</dd></div>
+        <div><dt>总耗时</dt><dd>{duration(run?.client_total_ms ?? run?.total_ms)}</dd></div>
+        <div><dt>正文分片</dt><dd>{run?.text_chunks ?? '—'}</dd></div>
         <div><dt>用量</dt><dd>{total} Token</dd></div>
       </dl>
+      {run?.stream && timings ? <div className="debug-note tabular">
+        上游首字 {duration(timings.first_ms)}　上游 {timings.upstream_count} 段　转发 {timings.sent_count} 段　浏览器接收跨度 {duration(span)}
+        {timings.complete_only ? '　上游仅返回完整文本' : null}
+      </div> : null}
       {usage ? <div className="debug-note tabular">输入 {usage.prompt_tokens ?? '—'} Token　输出 {usage.completion_tokens ?? '—'} Token</div> : null}
     </section>
   )

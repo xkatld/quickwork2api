@@ -1,6 +1,6 @@
 export const STAGES = {
   request: '收到请求', account: '选择账号', connect: '连接上游', connected: '连接成功',
-  sent: '已发送', first_event: '首个事件', first_text: '首字返回', retry: '重试',
+  sent: '已发送', first_event: '首个事件', first_text: '上游首字', retry: '重试',
   refresh: '刷新凭据', reset: '重置会话', failed: '请求失败', complete: '请求完成'
 }
 
@@ -53,6 +53,11 @@ export interface DebugTrace {
   count?: number
 }
 
+interface Sample {
+  ms: number
+  bytes: number
+}
+
 export interface DebugRun {
   state: 'running' | 'success' | 'failed' | 'cancelled'
   model: string
@@ -61,9 +66,15 @@ export interface DebugRun {
   stream: boolean
   status?: number
   first_text_ms?: number
+  client_first_text_ms?: number
+  client_total_ms?: number
+  client_last_text_ms?: number
+  text_chunks: number
+  heartbeats: number
+  timings?: ReturnType<typeof read_timings>
   total_ms: number
   chunks: number
-  chunk_samples?: { ms: number, bytes: number }[]
+  chunk_samples?: (Sample & { text_bytes: number })[]
   usage?: { prompt_tokens?: number, completion_tokens?: number, total_tokens?: number }
   trace: DebugTrace[]
   error?: ErrorCode
@@ -83,6 +94,27 @@ function allowed<T extends object>(list: T, value: unknown): value is keyof T {
 
 function count(value: unknown) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+}
+
+function read_samples(raw: unknown): Sample[] {
+  if (!Array.isArray(raw)) return []
+  const samples: Sample[] = []
+  for (const sample of raw.slice(0, 256)) {
+    const ms = count(sample?.ms)
+    const bytes = count(sample?.bytes)
+    if (ms !== undefined && bytes !== undefined) samples.push({ ms, bytes })
+  }
+  return samples
+}
+
+function read_timings(data: Record<string, unknown>) {
+  return {
+    upstream: read_samples(data.upstream), sent: read_samples(data.sent),
+    upstream_count: count(data.upstream_count), sent_count: count(data.sent_count),
+    events_before_text: count(data.events_before_text), empty_deltas: count(data.empty_deltas),
+    complete_only: data.complete_only === true,
+    first_ms: count(data.first_ms), last_ms: count(data.last_ms)
+  }
 }
 
 class InvalidEvent extends Error {}
@@ -161,6 +193,9 @@ function read_response(run: DebugRun, data: Record<string, unknown>, elapsed: nu
   const text = choice?.delta?.content ?? choice?.message?.content
   if (typeof text === 'string' && text.length) {
     run.first_text_ms ??= elapsed
+    run.client_first_text_ms ??= elapsed
+    run.client_last_text_ms = elapsed
+    run.text_chunks++
     run.answer += text
   }
   run.chunks++
@@ -175,15 +210,23 @@ export async function run_debug(
   const { model, stream, prompt, api_key } = input
   const run: DebugRun = {
     state: 'running', model, stream, started_at: new Date().toISOString(), request_id: null,
-    total_ms: 0, chunks: 0, trace: [], answer: ''
+    total_ms: 0, chunks: 0, text_chunks: 0, heartbeats: 0, trace: [], answer: ''
   }
-  const samples: { ms: number, bytes: number }[] = []
+  const samples: NonNullable<DebugRun['chunk_samples']> = []
   const encoder = new TextEncoder()
   const started = performance.now()
   const elapsed = () => Math.round(performance.now() - started)
   const publish = () => update({ ...run, total_ms: elapsed() })
   publish()
-  const timer = setInterval(publish, 100)
+  const timer = setInterval(publish, 500)
+  let pending: number | undefined
+  const render = () => {
+    if (pending !== undefined) return
+    pending = requestAnimationFrame(() => {
+      pending = undefined
+      publish()
+    })
+  }
   let connected = false
   try {
     const response = await fetch('/admin/api/debug/chat', {
@@ -207,6 +250,10 @@ export async function run_debug(
     if (!response.body) throw new InvalidEvent()
     for await (const { event, raw } of events(response.body)) {
       if (signal.aborted) return
+      if (event === 'heartbeat') {
+        run.heartbeats++
+        continue
+      }
       if (event !== 'trace' && event !== 'response' && event !== 'end') continue
       if (event === 'response' && raw.trim() === '[DONE]') continue
       const data = JSON.parse(raw)
@@ -216,10 +263,16 @@ export async function run_debug(
         run.trace = [...run.trace, trace]
         if (trace.stage === 'first_text') run.first_text_ms = trace.ms
         if (trace.stage === 'failed') run.error = trace.code ?? run.error ?? 'request_failed'
+        render()
       } else if (event === 'response') {
         const ms = elapsed()
+        const offset = run.answer.length
         read_response(run, data, ms)
-        if (data.error == null && samples.length < 256) samples.push({ ms, bytes: encoder.encode(raw).length })
+        if (data.error == null && samples.length < 256) {
+          samples.push({ ms, bytes: encoder.encode(raw).length, text_bytes: encoder.encode(run.answer.slice(offset)).length })
+        }
+        if (offset === 0 && run.answer.length) publish()
+        else render()
       } else {
         const status = count(data.status)
         const ms = count(data.ms)
@@ -228,6 +281,7 @@ export async function run_debug(
         }
         run.status = status
         run.total_ms = ms
+        if (data.timings) run.timings = read_timings(data.timings)
         if (/^chatcmpl-[a-f0-9]{32}$/i.test(data.request_id)) run.request_id = data.request_id
         if (status < 200 || status >= 300) run.error ??= 'request_failed'
         run.state = run.error ? 'failed' : 'success'
@@ -240,6 +294,8 @@ export async function run_debug(
       ? 'invalid_event' : connected ? 'stream_interrupted' : 'network_error'
   } finally {
     clearInterval(timer)
+    if (pending !== undefined) cancelAnimationFrame(pending)
+    run.client_total_ms = elapsed()
     run.chunk_samples = samples
     if (run.state === 'running') {
       run.total_ms = elapsed()
@@ -257,6 +313,9 @@ export function export_debug(run: DebugRun) {
     started_at: run.started_at,
     request_id: run.request_id,
     state, stream, status, first_text_ms, total_ms, chunks, usage, error, trace,
+    client_first_text_ms: run.client_first_text_ms, client_last_text_ms: run.client_last_text_ms,
+    client_total_ms: run.client_total_ms, text_chunks: run.text_chunks, heartbeats: run.heartbeats,
+    timings: run.timings,
     chunk_samples: run.chunk_samples
   }
   const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' })
