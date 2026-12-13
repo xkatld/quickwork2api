@@ -118,6 +118,8 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 	if err != nil {
 		return ChatResult{}, fmt.Errorf("upstream WebSocket dialer failed: %w", err)
 	}
+	debug := debug_from(ctx)
+	debug.trace(debugEvent{Stage: "connect"})
 	conn, resp, err := dialer.DialContext(ctx, wsURL, headers)
 	if err != nil {
 		detail := ""
@@ -129,6 +131,7 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 		return ChatResult{}, &UpstreamError{StatusCode: status, Err: fmt.Errorf("upstream WebSocket dial failed%s: %w", detail, err)}
 	}
 	defer conn.Close()
+	debug.trace(debugEvent{Stage: "connected", Status: http.StatusSwitchingProtocols})
 	stop_close := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop_close()
 
@@ -278,6 +281,7 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 	if err := send(map[string]any{"type": "user_message", "payload": payload}); err != nil {
 		return ChatResult{}, fmt.Errorf("send user_message: %w", err)
 	}
+	debug.trace(debugEvent{Stage: "sent"})
 
 	result, err := u.readEvents(ctx, conn, gateway, threadID, in.BridgeActive, in.AllowedTools, onEvent)
 	result.ThreadID = threadID
@@ -498,6 +502,8 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 		"chat_complete":  true,
 	}
 	var pendingFrames []string
+	debug := debug_from(ctx)
+	first_text := true
 	for {
 		select {
 		case <-ctx.Done():
@@ -558,6 +564,9 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 		if err := json.Unmarshal([]byte(jsonStr), &env); err != nil {
 			continue
 		}
+		if len(eventCounts) == 0 {
+			debug.trace(debugEvent{Stage: "first_event", Bytes: len(jsonStr)})
+		}
 		eventCounts[env.Type]++
 		switch env.Type {
 		case "message_start", "text_delta", "tool_start":
@@ -568,6 +577,10 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 			delta := deltaText(env.Payload)
 			if delta == "" {
 				continue
+			}
+			if first_text && hasVisibleText(delta) {
+				debug.trace(debugEvent{Stage: "first_text", Bytes: len(delta)})
+				first_text = false
 			}
 			text.WriteString(delta)
 			if onEvent != nil {
@@ -583,6 +596,10 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 				}
 				_ = json.Unmarshal(env.Payload, &p)
 				if p.Text != "" {
+					if hasVisibleText(p.Text) {
+						debug.trace(debugEvent{Stage: "first_text", Bytes: len(p.Text)})
+						first_text = false
+					}
 					text.WriteString(p.Text)
 					if onEvent != nil {
 						if err := onEvent(StreamEvent{Type: "text", Text: p.Text}); err != nil {

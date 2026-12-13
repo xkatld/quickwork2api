@@ -170,6 +170,7 @@ func retry_delay(ctx context.Context, attempt int) error {
 
 func (s *Server) run_chat(ctx context.Context, id string, pinned int64, in *ChatInput, reset func(), run func(*Session) (bool, error)) (*store.Account, int, error) {
 	limit := max(1, s.cfg.MaxAttempts)
+	debug := debug_from(ctx)
 	excluded := make(map[int64]bool)
 	tried := make(map[int64]bool)
 	refreshed := make(map[int64]bool)
@@ -202,12 +203,16 @@ func (s *Server) run_chat(ctx context.Context, id string, pinned int64, in *Chat
 				break
 			}
 		}
+		debug.trace(debugEvent{Stage: "account", Attempt: attempts + 1, AccountID: account.ID, ProxyID: account.ProxyID})
 		sess := SessionFromAccount(account, s.cfg)
 		proxy, err := s.accounts.ResolveProxyURL(ctx, account.ProxyID)
+		code := "proxy_error"
 		if err == nil {
 			err = sess.validate()
+			code = "invalid_session"
 		}
 		if err != nil {
+			debug.trace(debugEvent{Stage: "retry", Attempt: attempts + 1, Code: code, Action: "next_account"})
 			s.accounts.ReportFailure(ctx, account.ID, err)
 			excluded[account.ID] = true
 			failure = err
@@ -235,35 +240,32 @@ func (s *Server) run_chat(ctx context.Context, id string, pinned int64, in *Chat
 			s.accounts.ReportFailure(ctx, account.ID, err)
 			account.LastError = err.Error()
 		}
-		if started || attempts == limit {
+		if started || attempts == limit || action == STOP || action == INVALID_REQUEST || action == CORRECT_TOOL && corrected {
 			break
 		}
+		if action == REFRESH && refreshed[account.ID] || action == NEW_SESSION && in.CreateSession {
+			action = NEXT_ACCOUNT
+		}
+		debug.problem("retry", attempts, err, action)
 		switch action {
 		case TEMPORARY:
 			if err := retry_delay(ctx, attempts); err != nil {
 				return last, attempts, err
 			}
 		case REFRESH:
-			if !refreshed[account.ID] {
-				refreshed[account.ID] = true
-				next, err = s.accounts.RefreshRejected(ctx, account)
-				if err == nil {
-					continue
-				}
+			refreshed[account.ID] = true
+			next, err = s.accounts.RefreshRejected(ctx, account)
+			if err == nil {
+				debug.trace(debugEvent{Stage: "refresh", Attempt: attempts})
+				continue
 			}
+			debug.trace(debugEvent{Stage: "refresh", Attempt: attempts, Code: "refresh_failed"})
 			excluded[account.ID] = true
 		case NEW_SESSION:
-			if !in.CreateSession {
-				next = account
-			} else {
-				excluded[account.ID] = true
-			}
+			next = account
 		case NEXT_ACCOUNT:
 			excluded[account.ID] = true
 		case CORRECT_TOOL:
-			if corrected {
-				return last, attempts, err
-			}
 			corrected = true
 			in.SystemPrompt = appendCorrectionPrompt(in.SystemPrompt, unauthorizedToolCorrectionPrompt(in.AllowedTools))
 			next = account
@@ -271,6 +273,7 @@ func (s *Server) run_chat(ctx context.Context, id string, pinned int64, in *Chat
 			return last, attempts, err
 		}
 		reset()
+		debug.trace(debugEvent{Stage: "reset", Attempt: attempts})
 	}
 	return last, attempts, failure
 }

@@ -1,8 +1,10 @@
-import { memo, useCallback, useEffect, useState, type FormEvent } from 'react'
+import { memo, useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
+import { Gauge, ListChecks, Trash2, TriangleAlert, X } from 'lucide-react'
 import {
   ApiError,
   assign_proxies,
   batch_import_proxies,
+  delete_failed_proxies,
   delete_proxy,
   list_proxies,
   test_proxies,
@@ -11,6 +13,7 @@ import {
 import { format_proxy_latency, format_relative_time } from '../format_utils'
 import type { ProxyBatchImportResult, ProxyItem } from '../types'
 import { ImportIcon } from './nav_icons'
+import '../styles/proxy_batch.css'
 
 interface ProxiesPanelProps {
   on_unauthorized: () => void
@@ -19,14 +22,20 @@ interface ProxiesPanelProps {
 interface ProxyRowProps {
   proxy: ProxyItem
   now_sec: number
-  busy_id: number | null
+  is_busy: boolean
+  selected: boolean
+  on_select: (id: number) => void
   on_test: (id: number) => void
   on_toggle: (id: number) => void
   on_delete: (id: number) => void
 }
 
-function get_latency_badge_class(latency_ms: number, last_tested_at: number, last_error: string): string {
-  if (last_error && latency_ms <= 0) {
+function is_failed(proxy: ProxyItem): boolean {
+  return proxy.last_checked_at > 0 && proxy.last_latency_ms <= 0 && proxy.last_error.trim() !== ''
+}
+
+function get_latency_badge_class(latency_ms: number, last_tested_at: number, failed: boolean): string {
+  if (failed) {
     return 'latency-badge latency-danger'
   }
   if (latency_ms > 0) {
@@ -47,25 +56,35 @@ function get_latency_badge_class(latency_ms: number, last_tested_at: number, las
 const ProxyRow = memo(function ProxyRow({
   proxy,
   now_sec,
-  busy_id,
+  is_busy,
+  selected,
+  on_select,
   on_test,
   on_toggle,
   on_delete
 }: ProxyRowProps) {
   const [confirming_delete, set_confirming_delete] = useState(false)
-  const is_busy = busy_id === proxy.id
-  const has_error = Boolean(proxy.last_error)
+  const has_error = is_failed(proxy)
   const latency_class = get_latency_badge_class(
     proxy.last_latency_ms,
     proxy.last_checked_at,
-    proxy.last_error
+    has_error
   )
 
   return (
-    <tr className="list-row proxy-card-row">
+    <tr className="list-row proxy-card-row" data-selected={selected}>
       <td className="cell-identity" data-label="代理节点">
         <div className="identity-head">
-          <div className="row-primary">{proxy.name || `代理 #${proxy.id}`}</div>
+          <label className="proxy-pick row-primary">
+            <input
+              type="checkbox"
+              checked={selected}
+              disabled={is_busy}
+              aria-label={`选择代理 #${proxy.id} ${proxy.name}`}
+              onChange={() => on_select(proxy.id)}
+            />
+            {proxy.name || `代理 #${proxy.id}`}
+          </label>
           <span
             className={
               (proxy.enabled ? 'status-badge badge-healthy' : 'status-badge badge-disabled') +
@@ -94,7 +113,7 @@ const ProxyRow = memo(function ProxyRow({
       <td className="mono cell-meta-right" data-label="测速延迟">
         <div className="cell-value">
           <span className={latency_class}>
-            {format_proxy_latency(proxy.last_latency_ms, proxy.last_checked_at, proxy.last_error)}
+            {format_proxy_latency(proxy.last_latency_ms, proxy.last_checked_at, has_error ? proxy.last_error : '')}
           </span>
           <div className="row-sub">检查于 {format_relative_time(proxy.last_checked_at, now_sec)}</div>
         </div>
@@ -159,7 +178,11 @@ export function ProxiesPanel({ on_unauthorized }: ProxiesPanelProps) {
   const [proxies, set_proxies] = useState<ProxyItem[]>([])
   const [loading, set_loading] = useState(true)
   const [busy_id, set_busy_id] = useState<number | null>(null)
-  const [testing_all, set_testing_all] = useState(false)
+  const [testing, set_testing] = useState<'all' | 'selected' | 'one' | null>(null)
+  const [failed_only, set_failed_only] = useState(false)
+  const [selected, set_selected] = useState(() => new Set<number>())
+  const [deleting, set_deleting] = useState(false)
+  const delete_dialog = useRef<HTMLDialogElement>(null)
   const [assigning, set_assigning] = useState(false)
   const [importing, set_importing] = useState(false)
   const [import_open, set_import_open] = useState<boolean | null>(null)
@@ -201,24 +224,42 @@ export function ProxiesPanel({ on_unauthorized }: ProxiesPanelProps) {
   }, [load_proxies])
 
   const now_sec = Math.floor(Date.now() / 1000)
+  const busy = loading || testing !== null || assigning || importing || deleting || busy_id !== null
   let enabled_count = 0
-  let disabled_count = 0
-  let error_count = 0
+  const failures: ProxyItem[] = []
+  const selected_ids: number[] = []
+  const deletable_ids: number[] = []
   for (const item of proxies) {
-    if (item.enabled) {
-      enabled_count += 1
-    } else {
-      disabled_count += 1
-    }
-    if (item.last_error) {
-      error_count += 1
+    if (item.enabled) enabled_count += 1
+    const failed = is_failed(item)
+    if (failed) failures.push(item)
+    if (selected.has(item.id) && (!failed_only || failed)) {
+      selected_ids.push(item.id)
+      if (failed && item.bound_count === 0) deletable_ids.push(item.id)
     }
   }
-
+  const visible = failed_only ? failures : proxies
+  const protected_count = selected_ids.length - deletable_ids.length
   const show_import = import_open ?? (!loading && proxies.length === 0)
+
+  const handle_select = useCallback((id: number) => {
+    set_selected((previous) => {
+      const next = new Set(previous)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }, [])
+
+  function change_filter(only_failed: boolean) {
+    if (only_failed === failed_only) return
+    set_failed_only(only_failed)
+    set_selected(new Set(failures.filter((item) => selected.has(item.id)).map((item) => item.id)))
+  }
 
   async function handle_batch_import(event: FormEvent) {
     event.preventDefault()
+    if (busy) return
     if (!import_text.trim()) {
       set_feedback({ kind: 'warn', text: '请先粘贴至少一条代理地址' })
       return
@@ -255,28 +296,21 @@ export function ProxiesPanel({ on_unauthorized }: ProxiesPanelProps) {
     }
   }
 
-  async function handle_test_all() {
-    set_testing_all(true)
+  async function handle_batch_delete() {
+    if (busy || !deletable_ids.length || !delete_dialog.current?.open) return
+    delete_dialog.current.close()
+    set_deleting(true)
     set_feedback(null)
     try {
-      const summary = await test_proxies()
-      if (summary.proxies.length > 0) {
-        set_proxies(summary.proxies)
-      } else {
-        await load_proxies()
-      }
-      const total = summary.passed + summary.failed
-      if (summary.failed > 0) {
-        set_feedback({
-          kind: 'warn',
-          text: `全部测速完成：共 ${total} 条，通过 ${summary.passed} 条，异常 ${summary.failed} 条`
-        })
-      } else {
-        set_feedback({
-          kind: 'success',
-          text: total > 0 ? `全部 ${total} 条代理测速通过` : '全部代理测速完成'
-        })
-      }
+      const result = await delete_failed_proxies(deletable_ids)
+      set_proxies(result.proxies)
+      set_selected(new Set())
+      if (!result.proxies.length) set_failed_only(false)
+      const skipped = protected_count + result.skipped
+      set_feedback({
+        kind: skipped ? 'warn' : 'success',
+        text: `已删除 ${result.deleted} 条失败代理，跳过 ${skipped} 条${result.skipped ? '，部分节点状态已变化' : ''}`
+      })
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         on_unauthorized()
@@ -284,10 +318,10 @@ export function ProxiesPanel({ on_unauthorized }: ProxiesPanelProps) {
       }
       set_feedback({
         kind: 'error',
-        text: err instanceof Error ? err.message : '全部测速失败'
+        text: err instanceof Error ? err.message : '批量删除代理失败'
       })
     } finally {
-      set_testing_all(false)
+      set_deleting(false)
     }
   }
 
@@ -316,47 +350,67 @@ export function ProxiesPanel({ on_unauthorized }: ProxiesPanelProps) {
     }
   }
 
-  const handle_test_one = useCallback(
-    async (id: number) => {
-      set_busy_id(id)
+  const run_test = useCallback(
+    async (mode: 'all' | 'selected' | 'one', ids?: number[]) => {
+      if (mode !== 'all' && !ids?.length) return
+      set_testing(mode)
       set_feedback(null)
       try {
-        const summary = await test_proxies([id])
-        if (summary.proxies.length > 0) {
-          set_proxies(summary.proxies)
+        const summary = await test_proxies(ids)
+        const rows = summary.proxies.length ? summary.proxies : await list_proxies()
+        const by_id = new Map(rows.map((item) => [item.id, item]))
+        const { skipped } = summary
+        if (ids) {
+          const requested = new Set(ids)
+          set_proxies((prev) => prev.map((row) =>
+            requested.has(row.id) ? by_id.get(row.id) ?? row : row
+          ))
         } else {
-          await load_proxies()
+          set_proxies(rows)
         }
-        const target = summary.proxies.find((item) => item.id === id)
-        if (summary.failed > 0 || (target && target.last_error)) {
+        set_selected((prev) => {
+          const keep = new Set(prev)
+          for (const id of prev) {
+            const row = by_id.get(id)
+            if (mode === 'one' && id !== ids?.[0]) continue
+            if (skipped || !row || !is_failed(row)) keep.delete(id)
+          }
+          return keep
+        })
+        if (mode === 'one' && ids) {
+          const target = by_id.get(ids[0])
+          const message = skipped || !target
+            ? '状态已变化，请重新测速'
+            : summary.failed ? `测速失败：${target.last_error}` : `测速通过，延迟 ${target.last_latency_ms} ms`
           set_feedback({
-            kind: 'warn',
-            text: `代理 #${id} 测速失败: ${target?.last_error || '连接异常'}`
+            kind: skipped || !target || summary.failed ? 'warn' : 'success',
+            text: `代理 #${ids[0]} ${message}`
           })
-        } else {
-          set_feedback({
-            kind: 'success',
-            text:
-              target && target.last_latency_ms > 0
-                ? `代理 #${id} 测速完成，延迟 ${target.last_latency_ms} ms`
-                : `代理 #${id} 测速完成`
-          })
+          return
         }
+        const label = mode === 'all' ? '全部测速' : '选中复测'
+        set_feedback({
+          kind: summary.failed || skipped ? 'warn' : 'success',
+          text: `${label}完成：通过 ${summary.passed} 条，失败 ${summary.failed} 条${skipped ? `，跳过 ${skipped} 条，请重新选择` : ''}`
+        })
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
           on_unauthorized()
           return
         }
+        set_selected(new Set())
         set_feedback({
           kind: 'error',
           text: err instanceof Error ? err.message : '代理测速失败'
         })
       } finally {
-        set_busy_id(null)
+        set_testing(null)
       }
     },
-    [load_proxies, on_unauthorized]
+    [on_unauthorized]
   )
+
+  const handle_test_one = useCallback((id: number) => run_test('one', [id]), [run_test])
 
   const handle_toggle = useCallback(
     async (id: number) => {
@@ -433,23 +487,24 @@ export function ProxiesPanel({ on_unauthorized }: ProxiesPanelProps) {
           <button
             type="button"
             className="btn"
-            disabled={testing_all || loading || proxies.length === 0}
-            onClick={handle_test_all}
+            disabled={busy || proxies.length === 0}
+            onClick={() => void run_test('all')}
           >
-            {testing_all ? '正在测速...' : '全部测速'}
+            <Gauge size={15} aria-hidden="true" />
+            {testing === 'all' ? '正在测速...' : '全部测速'}
           </button>
           <button
             type="button"
             className="btn"
-            disabled={assigning || loading || enabled_count === 0}
+            disabled={busy || enabled_count === 0}
             onClick={() => void handle_assign('unassigned')}
           >
             {assigning ? '正在分配...' : '分配未绑定'}
           </button>
           <button
             type="button"
-            className="btn btn-primary btn-main-action"
-            disabled={assigning || loading || enabled_count === 0}
+            className="btn btn-primary"
+            disabled={busy || enabled_count === 0}
             onClick={() => void handle_assign('all')}
           >
             全部重新均衡分配
@@ -459,6 +514,7 @@ export function ProxiesPanel({ on_unauthorized }: ProxiesPanelProps) {
 
       {feedback ? (
         <div
+          role={feedback.kind === 'error' ? 'alert' : 'status'}
           className={
             feedback.kind === 'error'
               ? 'banner banner-error'
@@ -471,7 +527,7 @@ export function ProxiesPanel({ on_unauthorized }: ProxiesPanelProps) {
         </div>
       ) : null}
 
-      <section className="metrics-bar metrics-bar-4 metrics-scroll" aria-label="代理池统计">
+      <section className="metrics-bar metrics-bar-4 proxy-stats" aria-label="代理池统计">
         <div className="metric-cell">
           <div className="metric-label">代理总数</div>
           <div className="metric-value">{proxies.length}</div>
@@ -482,11 +538,11 @@ export function ProxiesPanel({ on_unauthorized }: ProxiesPanelProps) {
         </div>
         <div className="metric-cell">
           <div className="metric-label">已禁用</div>
-          <div className="metric-value metric-disabled">{disabled_count}</div>
+          <div className="metric-value metric-disabled">{proxies.length - enabled_count}</div>
         </div>
         <div className="metric-cell">
           <div className="metric-label">测速异常</div>
-          <div className="metric-value metric-danger">{error_count}</div>
+          <div className="metric-value metric-danger">{failures.length}</div>
         </div>
       </section>
 
@@ -522,7 +578,7 @@ export function ProxiesPanel({ on_unauthorized }: ProxiesPanelProps) {
                 />
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                <button type="submit" className="btn btn-primary" disabled={importing}>
+                <button type="submit" className="btn btn-primary" disabled={busy}>
                   {importing ? '正在导入...' : '确认导入'}
                 </button>
                 {import_result ? (
@@ -548,10 +604,98 @@ export function ProxiesPanel({ on_unauthorized }: ProxiesPanelProps) {
         ) : null}
 
         <section className="surface-panel panel-list-host">
+          {proxies.length > 0 ? (
+            <div className="toolbar proxy-batch">
+              <div className="filter-tabs" role="group" aria-label="测速结果筛选">
+                <button
+                  type="button"
+                  className={failed_only ? 'filter-tab' : 'filter-tab filter-tab-active'}
+                  aria-pressed={!failed_only}
+                  disabled={busy}
+                  onClick={() => change_filter(false)}
+                >
+                  全部 {proxies.length}
+                </button>
+                <button
+                  type="button"
+                  className={failed_only ? 'filter-tab filter-tab-active' : 'filter-tab'}
+                  aria-pressed={failed_only}
+                  disabled={busy}
+                  onClick={() => change_filter(true)}
+                >
+                  测速失败 {failures.length}
+                </button>
+              </div>
+              <div className="proxy-batch-selection">
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busy || !failures.length}
+                  onClick={() => set_selected(new Set(failures.map((item) => item.id)))}
+                >
+                  <ListChecks size={15} aria-hidden="true" />
+                  全选异常
+                </button>
+                <span aria-live="polite">
+                  已选 <strong>{selected_ids.length}</strong> 条，可删 {deletable_ids.length} 条
+                </span>
+                {selected_ids.length > 0 ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    title="清空选择"
+                    aria-label="清空选择"
+                    disabled={busy}
+                    onClick={() => set_selected(new Set())}
+                  >
+                    <X size={15} aria-hidden="true" />
+                  </button>
+                ) : null}
+              </div>
+              <div className="proxy-batch-actions">
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busy || !selected_ids.length}
+                  onClick={() => void run_test('selected', selected_ids)}
+                >
+                  <Gauge size={15} aria-hidden="true" />
+                  {testing === 'selected' ? '正在复测...' : '复测选中'}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger"
+                  disabled={busy || !deletable_ids.length}
+                  onClick={() => delete_dialog.current?.showModal()}
+                >
+                  <Trash2 size={15} aria-hidden="true" />
+                  {deleting ? '正在删除...' : '删除失败项'}
+                </button>
+              </div>
+            </div>
+          ) : null}
+          <dialog ref={delete_dialog} className="proxy-dialog" aria-labelledby="proxy-delete-title" aria-describedby="proxy-delete-note">
+            <h2 id="proxy-delete-title">
+              <TriangleAlert size={19} aria-hidden="true" />
+              删除 {deletable_ids.length} 条测速失败的代理？
+            </h2>
+            <p id="proxy-delete-note">
+              已选 {selected_ids.length} 条，预计跳过 {protected_count} 条。仅删除仍测速失败且未绑定账号的代理，删除后不可恢复。
+            </p>
+            <div className="proxy-dialog-actions">
+              <button type="button" className="btn" onClick={() => delete_dialog.current?.close()}>取消</button>
+              <button type="button" className="btn btn-danger" disabled={busy || !deletable_ids.length} onClick={handle_batch_delete}>
+                <Trash2 size={15} aria-hidden="true" />
+                确认删除
+              </button>
+            </div>
+          </dialog>
           {loading && proxies.length === 0 ? (
             <div className="empty-state">正在加载家宽代理列表...</div>
           ) : proxies.length === 0 ? (
             <div className="empty-state">暂无家宽代理，请在上方批量导入。</div>
+          ) : visible.length === 0 ? (
+            <div className="empty-state">没有测速失败的代理。</div>
           ) : (
             <div className="table-wrap">
               <table className="data-table proxy-table">
@@ -565,12 +709,14 @@ export function ProxiesPanel({ on_unauthorized }: ProxiesPanelProps) {
                   </tr>
                 </thead>
                 <tbody>
-                  {proxies.map((proxy) => (
+                  {visible.map((proxy) => (
                     <ProxyRow
                       key={proxy.id}
                       proxy={proxy}
                       now_sec={now_sec}
-                      busy_id={busy_id}
+                      is_busy={busy}
+                      selected={selected.has(proxy.id)}
+                      on_select={handle_select}
                       on_test={handle_test_one}
                       on_toggle={handle_toggle}
                       on_delete={handle_delete}

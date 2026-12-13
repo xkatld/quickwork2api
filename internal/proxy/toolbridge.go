@@ -484,7 +484,6 @@ type streamToolFilter struct {
 	activeOpen  string
 	activeClose string
 	truncated   bool
-	raw         strings.Builder
 }
 
 func newStreamToolFilter() *streamToolFilter {
@@ -495,7 +494,9 @@ func (f *streamToolFilter) push(delta string) string {
 	if delta == "" {
 		return ""
 	}
-	f.raw.WriteString(delta)
+	if !f.inTag && f.buf == "" && !strings.Contains(delta, "<") {
+		return delta
+	}
 	f.buf += delta
 	var out strings.Builder
 	for f.buf != "" {
@@ -590,10 +591,6 @@ func (f *streamToolFilter) flush() string {
 	rem := stripToolTags(f.buf)
 	f.buf = ""
 	return rem
-}
-
-func (f *streamToolFilter) fullText() string {
-	return f.raw.String()
 }
 
 func partialToolTagStart(s string) int {

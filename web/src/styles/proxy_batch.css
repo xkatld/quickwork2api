@@ -1,0 +1,153 @@
+.proxy-batch,
+.proxy-batch-actions,
+.proxy-batch-selection,
+.proxy-dialog-actions,
+.proxy-dialog h2,
+.proxy-pick {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.proxy-batch-actions,
+.proxy-batch-selection {
+  flex-wrap: wrap;
+}
+
+.proxy-batch-selection {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+.proxy-batch-selection strong {
+  color: var(--accent-hover);
+}
+
+.proxy-batch .filter-tab:disabled {
+  cursor: not-allowed;
+}
+
+.proxy-batch .btn,
+.proxy-batch .filter-tab {
+  min-height: 32px;
+}
+
+.proxy-pick {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.proxy-pick input {
+  margin: 0;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  accent-color: var(--accent-primary);
+  cursor: pointer;
+}
+
+.proxy-table .cell-identity .row-sub {
+  padding-inline-start: 24px;
+  overflow-wrap: anywhere;
+}
+
+.proxy-table tbody tr.list-row[data-selected='true'] {
+  background-color: var(--accent-soft);
+  box-shadow: inset 3px 0 var(--accent-primary);
+}
+
+.proxy-batch button:focus-visible,
+.proxy-pick input:focus-visible,
+.proxy-dialog button:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 2px;
+}
+
+.proxy-dialog {
+  width: min(400px, calc(100% - 32px));
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  padding: 20px;
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-sheet);
+}
+
+.proxy-dialog::backdrop {
+  background-color: rgb(17 24 33 / 45%);
+}
+
+.proxy-dialog h2 {
+  font-size: 16px;
+  margin: 0;
+}
+
+.proxy-dialog h2 svg {
+  color: var(--status-danger);
+  flex: none;
+}
+
+.proxy-dialog p {
+  color: var(--text-secondary);
+  line-height: 1.7;
+  margin: 12px 0 20px;
+}
+
+.proxy-dialog-actions {
+  justify-content: flex-end;
+}
+
+@media (min-width: 769px) {
+  .proxy-table .mobile-only-badge {
+    display: none;
+  }
+}
+
+@media (max-width: 768px) {
+  .proxy-stats .metric-cell {
+    padding: 10px 6px;
+    text-align: center;
+    overflow-wrap: anywhere;
+  }
+
+  .proxy-stats .metric-value {
+    font-size: 18px;
+  }
+
+  .proxy-batch .filter-tabs,
+  .proxy-batch-actions,
+  .proxy-dialog-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+    overflow: visible;
+  }
+
+  .proxy-batch .btn,
+  .proxy-batch .filter-tab,
+  .proxy-dialog .btn {
+    min-height: 40px;
+    padding-inline: 6px;
+  }
+
+  .proxy-batch-selection {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .proxy-pick {
+    min-height: 36px;
+    flex: 1;
+  }
+
+  .proxy-pick input {
+    height: 20px;
+    width: 20px;
+  }
+
+  .proxy-table .cell-identity .row-sub {
+    padding-inline-start: 28px;
+  }
+}

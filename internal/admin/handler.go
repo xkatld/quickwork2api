@@ -27,11 +27,12 @@ var staticFiles embed.FS
 const sessionCookieName = "qw_admin_session"
 
 type Handler struct {
-	cfg      *config.Config
-	store    *store.Store
-	accounts *accounts.Manager
-	webFlows *oauth.WebFlowManager
-	staticFS fs.FS
+	cfg       *config.Config
+	store     *store.Store
+	accounts  *accounts.Manager
+	webFlows  *oauth.WebFlowManager
+	staticFS  fs.FS
+	DebugChat http.HandlerFunc
 }
 
 func NewHandler(cfg *config.Config, st *store.Store, mgr *accounts.Manager) *Handler {
@@ -123,6 +124,8 @@ func (h *Handler) serveAPI(w http.ResponseWriter, r *http.Request) {
 		h.handleAuthPassword(w, r, user)
 	case p == "/overview" && r.Method == http.MethodGet:
 		h.handleOverview(w, r)
+	case p == "/debug/chat" && r.Method == http.MethodPost && h.DebugChat != nil:
+		h.DebugChat(w, r)
 	case p == "/accounts" && r.Method == http.MethodGet:
 		h.handleListAccounts(w, r)
 	case p == "/accounts/refresh-all" && r.Method == http.MethodPost:
@@ -145,6 +148,8 @@ func (h *Handler) serveAPI(w http.ResponseWriter, r *http.Request) {
 		h.handleCreateProxy(w, r)
 	case p == "/proxies/batch" && r.Method == http.MethodPost:
 		h.handleBatchImportProxies(w, r)
+	case p == "/proxies/delete-failed" && r.Method == http.MethodPost:
+		h.handleDeleteFailedProxies(w, r)
 	case p == "/proxies/test" && r.Method == http.MethodPost:
 		h.handleTestProxies(w, r)
 	case p == "/proxies/assign" && r.Method == http.MethodPost:
@@ -923,7 +928,14 @@ func (h *Handler) handleTestProxy(w http.ResponseWriter, r *http.Request, id int
 	} else {
 		passed = 1
 	}
-	_ = h.store.UpdateProxyCheck(r.Context(), id, ms, errMsg)
+	if err := h.store.UpdateProxyCheckIfCurrent(r.Context(), p, ms, errMsg); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusConflict, "proxy_changed", "代理状态已变化，请重新测速")
+		} else {
+			writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		}
+		return
+	}
 	updated, err := h.store.GetProxy(r.Context(), id)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
@@ -946,8 +958,11 @@ func (h *Handler) handleTestProxies(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		IDs []int64 `json:"ids"`
 	}
-	if r.Body != nil {
-		_ = decodeJSONBody(w, r, &req)
+	if r.Body != nil && r.ContentLength != 0 {
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
 	}
 	all, err := h.store.ListProxies(r.Context())
 	if err != nil {
@@ -955,6 +970,7 @@ func (h *Handler) handleTestProxies(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var targets []store.Proxy
+	requested := len(all)
 	if len(req.IDs) == 0 {
 		targets = all
 	} else {
@@ -962,6 +978,7 @@ func (h *Handler) handleTestProxies(w http.ResponseWriter, r *http.Request) {
 		for _, id := range req.IDs {
 			want[id] = true
 		}
+		requested = len(want)
 		for _, p := range all {
 			if want[p.ID] {
 				targets = append(targets, p)
@@ -970,10 +987,8 @@ func (h *Handler) handleTestProxies(w http.ResponseWriter, r *http.Request) {
 	}
 
 	type testOutcome struct {
-		id        int64
 		latencyMS int64
 		errMsg    string
-		passed    bool
 	}
 	outcomes := make([]testOutcome, len(targets))
 	sem := make(chan struct{}, 8)
@@ -986,18 +1001,24 @@ func (h *Handler) handleTestProxies(w http.ResponseWriter, r *http.Request) {
 			defer func() { <-sem }()
 			ms, err := netproxy.ProbeProxy(r.Context(), item.ProxyURL)
 			if err != nil {
-				outcomes[idx] = testOutcome{id: item.ID, latencyMS: 0, errMsg: err.Error(), passed: false}
+				outcomes[idx] = testOutcome{errMsg: err.Error()}
 				return
 			}
-			outcomes[idx] = testOutcome{id: item.ID, latencyMS: ms, errMsg: "", passed: true}
+			outcomes[idx] = testOutcome{latencyMS: ms}
 		}(i, p)
 	}
 	wg.Wait()
 
 	var passed, failed int
-	for _, out := range outcomes {
-		_ = h.store.UpdateProxyCheck(r.Context(), out.id, out.latencyMS, out.errMsg)
-		if out.passed {
+	for i, out := range outcomes {
+		if err := h.store.UpdateProxyCheckIfCurrent(r.Context(), &targets[i], out.latencyMS, out.errMsg); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		if out.errMsg == "" {
 			passed++
 		} else {
 			failed++
@@ -1012,6 +1033,7 @@ func (h *Handler) handleTestProxies(w http.ResponseWriter, r *http.Request) {
 		"proxies": proxies,
 		"passed":  passed,
 		"failed":  failed,
+		"skipped": requested - passed - failed,
 	})
 }
 

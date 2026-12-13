@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
+import { SquareTerminal } from 'lucide-react'
 import { get_auth_status, logout_admin } from './api_client'
 import { AccountsPanel } from './components/accounts_panel'
 import { LoginView } from './components/login_view'
@@ -20,6 +21,9 @@ const KeysPanel = lazy(() =>
 )
 const OverviewPanel = lazy(() =>
   import('./components/overview_panel').then((m) => ({ default: m.OverviewPanel }))
+)
+const DebugPanel = lazy(() =>
+  import('./components/debug_panel').then((m) => ({ default: m.DebugPanel }))
 )
 
 export function App() {
@@ -152,6 +156,15 @@ export function App() {
               <OverviewIcon className="nav-icon" size={17} />
               <span>服务概览</span>
             </button>
+            <button
+              type="button"
+              aria-current={active_tab === 'debug' ? 'page' : undefined}
+              className={active_tab === 'debug' ? 'nav-item nav-item-active' : 'nav-item'}
+              onClick={() => set_active_tab('debug')}
+            >
+              <SquareTerminal className="nav-icon" size={17} />
+              <span>调试测试</span>
+            </button>
           </nav>
         </div>
 
@@ -184,6 +197,10 @@ export function App() {
         ) : active_tab === 'keys' ? (
           <Suspense fallback={<div className="empty-state">正在加载密钥管理...</div>}>
             <KeysPanel on_unauthorized={handle_unauthorized} />
+          </Suspense>
+        ) : active_tab === 'debug' ? (
+          <Suspense fallback={<div className="empty-state">正在加载调试测试...</div>}>
+            <DebugPanel on_unauthorized={handle_unauthorized} />
           </Suspense>
         ) : (
           <Suspense fallback={<div className="empty-state">正在加载服务概览...</div>}>
@@ -228,6 +245,16 @@ export function App() {
         >
           <OverviewIcon size={20} />
           <span>概览</span>
+        </button>
+        <button
+          type="button"
+          aria-label="调试测试"
+          aria-current={active_tab === 'debug' ? 'page' : undefined}
+          className={active_tab === 'debug' ? 'dock-item dock-item-active' : 'dock-item'}
+          onClick={() => set_active_tab('debug')}
+        >
+          <SquareTerminal size={20} />
+          <span>调试</span>
         </button>
       </nav>
     </div>

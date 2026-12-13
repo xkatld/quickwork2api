@@ -1002,7 +1002,7 @@ textarea {
     bottom: 0;
     z-index: 35;
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     padding: 6px 6px calc(6px + env(safe-area-inset-bottom));
     background-color: rgba(255, 255, 255, 0.94);
     backdrop-filter: blur(14px);

@@ -113,7 +113,7 @@ function normalize_proxy(raw: Record<string, unknown>): ProxyItem {
     masked_url: String(raw.masked_url ?? raw.url ?? ''),
     enabled: enabled_val,
     bound_count: Number(raw.bound_count ?? raw.account_count ?? 0),
-    last_latency_ms: Number(raw.last_latency_ms ?? raw.latency_ms ?? 0),
+    last_latency_ms: Number(raw.latency_ms ?? raw.last_latency_ms ?? 0),
     last_checked_at: Number(raw.last_checked_at ?? raw.last_tested_at ?? 0),
     last_error: String(raw.last_error ?? ''),
     created_at: raw.created_at !== undefined ? Number(raw.created_at) : undefined,
@@ -458,17 +458,44 @@ export async function batch_import_proxies(raw_text: string): Promise<ProxyBatch
   }
 }
 
-export async function test_proxies(ids?: number[]): Promise<ProxyTestSummary> {
+function validate_proxy_ids(ids: number[]) {
+  if (!ids.length || ids.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
+    throw new Error('请选择有效的代理节点')
+  }
+}
+
+export async function delete_failed_proxies(ids: number[]) {
+  validate_proxy_ids(ids)
+  const data = await api_fetch<{
+    deleted: number
+    skipped: number
+    proxies: Record<string, unknown>[]
+  }>('/admin/api/proxies/delete-failed', {
+    method: 'POST',
+    body: JSON.stringify({ ids })
+  })
+  return {
+    deleted: data.deleted,
+    skipped: data.skipped,
+    proxies: data.proxies.map(normalize_proxy)
+  }
+}
+
+export async function test_proxies(ids?: number[]): Promise<ProxyTestSummary & { skipped: number }> {
+  if (ids) validate_proxy_ids(ids)
   const data = await api_fetch<Record<string, unknown>>('/admin/api/proxies/test', {
     method: 'POST',
     body: JSON.stringify({ ids: ids ?? [] })
   })
   const raw_proxies = Array.isArray(data?.proxies) ? data.proxies : []
   const proxies = raw_proxies.map((item) => normalize_proxy(item as Record<string, unknown>))
+  const passed = Number(data?.passed ?? 0)
+  const failed = Number(data?.failed ?? 0)
   return {
     proxies,
-    passed: Number(data?.passed ?? 0),
-    failed: Number(data?.failed ?? 0)
+    passed,
+    failed,
+    skipped: Number(data?.skipped ?? Math.max(0, (ids?.length ?? 0) - passed - failed))
   }
 }
 

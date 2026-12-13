@@ -31,19 +31,20 @@ func NewServer(cfg *config.Config, mgr *accounts.Manager) *Server {
 }
 
 func NewServerWithStore(cfg *config.Config, mgr *accounts.Manager, st *store.Store) *Server {
-	var adminHandler http.Handler
-	if st != nil && cfg.Admin.Enabled {
-		adminHandler = admin.NewHandler(cfg, st, mgr)
-	}
-	return &Server{
+	s := &Server{
 		cfg:      cfg,
 		accounts: mgr,
 		store:    st,
 		tokens:   NewAPIKeyAuthWithStore(cfg.APIKeys, st),
 		upstream: NewUpstream(cfg),
 		sessions: newConversationStore(cfg.SessionTTL.Duration(), 256),
-		admin:    adminHandler,
 	}
+	if st != nil && cfg.Admin.Enabled {
+		h := admin.NewHandler(cfg, st, mgr)
+		h.DebugChat = s.debug_chat
+		s.admin = h
+	}
+	return s
 }
 
 func (s *Server) Handler() http.Handler {
@@ -150,8 +151,13 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	toolSig := toolSignature(bridgeActive, allowedTools)
 
-	conv := s.sessions.acquire(conversationKey(r, &req, systemPromptText, bridgeActive, allowedTools))
-	defer s.sessions.release(conv)
+	debug := debug_from(r.Context())
+	conv := &conversation{}
+	reuse := s.cfg.SessionReuse && debug == nil
+	if reuse {
+		conv = s.sessions.acquire(conversationKey(r, &req, systemPromptText, bridgeActive, allowedTools))
+		defer s.sessions.release(conv)
+	}
 
 	fullImages, err := extractImages(req.Messages)
 	if err != nil {
@@ -161,7 +167,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	images := fullImages
 	resume := false
 	promptText := prompt
-	if s.cfg.SessionReuse && conv.systemPrompt == systemPromptText && conv.toolSignature == toolSig {
+	if reuse && conv.systemPrompt == systemPromptText && conv.toolSignature == toolSig {
 		if delta, ok := conv.delta(req.Messages); ok {
 			offset := countMessageImages(conv.messages)
 			if deltaPrompt, err := formatPromptFrom(delta, offset); err == nil && hasVisibleText(deltaPrompt) {
@@ -179,6 +185,10 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	threadID := strings.TrimSpace(r.Header.Get("X-Thread-Id"))
 	id := "chatcmpl-" + strings.ReplaceAll(uuid(), "-", "")
+	if debug != nil {
+		id = debug.id
+		threadID = ""
+	}
 	created := time.Now().Unix()
 	in := ChatInput{
 		Prompt:        promptText,
@@ -188,7 +198,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		SystemPrompt:  instructions,
 		ChatAgentID:   s.cfg.ChatAgentID,
 		CreateSession: true,
-		DeleteSession: !s.cfg.SessionReuse && !s.cfg.KeepSessions,
+		DeleteSession: !reuse && !s.cfg.KeepSessions,
 		Images:        images,
 		BridgeActive:  bridgeActive,
 		AllowedTools:  allowedTools,
@@ -219,16 +229,30 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	if resume {
 		pinned = conv.accountID
 	}
-	flusher, ok := w.(http.Flusher)
+	_, ok := w.(http.Flusher)
 	if req.Stream && !ok {
 		writeOpenAIError(w, http.StatusInternalServerError, "streaming_unavailable", "response writer does not support flushing")
 		return
 	}
+	controller := http.NewResponseController(w)
 	started := false
+	write_failed := false
+	write_data := func(body []byte) {
+		if write_failed || r.Context().Err() != nil {
+			return
+		}
+		_, err := fmt.Fprintf(w, "data: %s\n\n", body)
+		if err == nil {
+			err = controller.Flush()
+		}
+		if err != nil {
+			write_failed = true
+			cancel()
+		}
+	}
 	writeRaw := func(payload map[string]any) {
 		body, _ := json.Marshal(payload)
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", body)
-		flusher.Flush()
+		write_data(body)
 	}
 	ensureStarted := func() {
 		if started {
@@ -236,7 +260,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 		started = true
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Cache-Control", "no-cache, no-transform")
 		w.Header().Set("Connection", "keep-alive")
 		w.Header().Set("X-Accel-Buffering", "no")
 		if threadID != "" {
@@ -286,36 +310,27 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	run := func(sess *Session) (bool, error) {
 		var stream_filter *streamToolFilter
 		var emit EventFunc
-		var prefix strings.Builder
-		write_text := func(delta string) {
-			if delta == "" {
-				return
-			}
-			if !started {
-				if !hasVisibleText(delta) {
-					prefix.WriteString(delta)
-					return
-				}
-				delta = prefix.String() + delta
-			}
-			writeChunk(map[string]any{"content": delta}, nil)
-		}
+		var buffer streamBuffer
 		if req.Stream {
+			buffer.emit = func(delta string) { writeChunk(map[string]any{"content": delta}, nil) }
 			stream_filter = newStreamToolFilter()
 			emit = func(ev StreamEvent) error {
 				if ev.Type == "text" {
-					write_text(stream_filter.push(ev.Text))
+					buffer.push(stream_filter.push(ev.Text))
 				}
 				return ctx.Err()
 			}
 		}
 		var attempt_err error
 		res, attempt_err = s.upstream.Chat(ctx, sess, in, emit)
+		if req.Stream {
+			if attempt_err == nil {
+				buffer.push(stream_filter.flush())
+			}
+			buffer.flush()
+		}
 		if attempt_err != nil {
 			return started, attempt_err
-		}
-		if req.Stream {
-			write_text(stream_filter.flush())
 		}
 		if bridgeActive {
 			var replies []ToolCallReply
@@ -338,6 +353,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	usedAccount, attempts, lastErr := s.run_chat(ctx, id, pinned, &in, resetToFullSession, run)
 	if lastErr != nil {
+		debug.problem("failed", attempts, lastErr, STOP)
 		conv.reset()
 		if !started {
 			status, code := chat_error_status(lastErr)
@@ -347,11 +363,10 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 		logChatDone(id, startedAt, in, usedAccount, attempts, "failed", "", res.Usage, 0, lastErr)
 		writeStreamError(lastErr.Error())
-		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-		flusher.Flush()
+		write_data([]byte("[DONE]"))
 		return
 	}
-	if s.cfg.SessionReuse && res.ThreadID != "" {
+	if reuse && res.ThreadID != "" {
 		conv.threadID = res.ThreadID
 		conv.accountID = usedAccount.ID
 		conv.messages = append([]Message(nil), req.Messages...)
@@ -401,8 +416,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			"usage":   usageMap(res.Usage),
 		})
 	}
-	_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
-	flusher.Flush()
+	write_data([]byte("[DONE]"))
 }
 
 // accountLogLabel identifies an account in request logs without exposing

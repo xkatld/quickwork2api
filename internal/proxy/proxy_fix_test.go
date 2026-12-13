@@ -494,9 +494,9 @@ func TestToolTagStrippingAndStreamingFilter(t *testing.T) {
 	if streamed.String() != "Checking now. Done." {
 		t.Fatalf("expected streamed output without tags, got %q", streamed.String())
 	}
-	_, parsed := parseClientToolCalls(filter.fullText(), allowed)
+	_, parsed := parseClientToolCalls(strings.Join(chunks, ""), allowed)
 	if len(parsed) != 1 || parsed[0].Name != "read_file" {
-		t.Fatalf("expected parsed tool call from fullText, got %+v", parsed)
+		t.Fatalf("expected parsed tool call from complete reply, got %+v", parsed)
 	}
 }
 

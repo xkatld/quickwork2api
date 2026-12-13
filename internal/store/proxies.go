@@ -350,13 +350,21 @@ func (s *Store) UpdateProxy(ctx context.Context, id int64, name, rawURL *string,
 		en = 1
 	}
 	now := time.Now().Unix()
-	_, err = s.db.ExecContext(ctx, `
-UPDATE proxies SET name=?, proxy_url=?, protocol=?, host_port=?, enabled=?, updated_at=?
-WHERE id=?`,
-		nextName, nextURL, nextProto, nextHostPort, en, now, id,
+	res, err := s.db.ExecContext(ctx, `
+UPDATE proxies SET name=?, proxy_url=?2, protocol=?, host_port=?, enabled=?, updated_at=?,
+	latency_ms=CASE WHEN proxy_url=?2 THEN latency_ms ELSE 0 END,
+	last_checked_at=CASE WHEN proxy_url=?2 THEN last_checked_at ELSE 0 END,
+	last_error=CASE WHEN proxy_url=?2 THEN last_error ELSE '' END
+WHERE id=? AND proxy_url=?`,
+		nextName, nextURL, nextProto, nextHostPort, en, now, id, cur.ProxyURL,
 	)
 	if err != nil {
 		return nil, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return nil, err
+	} else if n == 0 {
+		return nil, sql.ErrNoRows
 	}
 	return s.GetProxy(ctx, id)
 }
@@ -378,13 +386,83 @@ func (s *Store) ToggleProxy(ctx context.Context, id int64) (*Proxy, error) {
 }
 
 func (s *Store) UpdateProxyCheck(ctx context.Context, id int64, latencyMS int64, errMsg string) error {
+	p, err := s.GetProxy(ctx, id)
+	if err != nil {
+		return err
+	}
+	return s.UpdateProxyCheckIfCurrent(ctx, p, latencyMS, errMsg)
+}
+
+func (s *Store) UpdateProxyCheckIfCurrent(ctx context.Context, p *Proxy, latencyMS int64, errMsg string) error {
 	now := time.Now().Unix()
-	_, err := s.db.ExecContext(ctx, `
+	res, err := s.db.ExecContext(ctx, `
 UPDATE proxies SET latency_ms=?, last_checked_at=?, last_error=?, updated_at=?
-WHERE id=?`,
-		latencyMS, now, truncate(errMsg, 300), now, id,
+WHERE id=? AND proxy_url=? AND last_checked_at=? AND latency_ms=? AND last_error=?`,
+		latencyMS, now, truncate(strings.TrimSpace(errMsg), 300), now,
+		p.ID, p.ProxyURL, p.LastCheckedAt, p.LatencyMS, p.LastError,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+var ErrInvalidProxyIDs = errors.New("请选择至少一个有效的代理节点")
+
+type DeleteFailedProxiesResult struct {
+	Deleted int `json:"deleted"`
+	Skipped int `json:"skipped"`
+}
+
+func (s *Store) DeleteFailedProxies(ctx context.Context, ids []int64) (DeleteFailedProxiesResult, error) {
+	var result DeleteFailedProxiesResult
+	if len(ids) == 0 {
+		return result, ErrInvalidProxyIDs
+	}
+	seen := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			return result, ErrInvalidProxyIDs
+		}
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return result, err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, `
+DELETE FROM proxies WHERE id=? AND last_checked_at>0 AND latency_ms<=0
+	AND trim(last_error, ?)<>''
+	AND NOT EXISTS (SELECT 1 FROM accounts WHERE accounts.proxy_id=proxies.id)`)
+	if err != nil {
+		return result, err
+	}
+	defer stmt.Close()
+	deleted := 0
+	for _, id := range ids {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		res, err := stmt.ExecContext(ctx, id, " \t\r\n\v\f\u00a0\u3000")
+		if err != nil {
+			return result, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return result, err
+		}
+		deleted += int(n)
+	}
+	if err := tx.Commit(); err != nil {
+		return result, err
+	}
+	return DeleteFailedProxiesResult{Deleted: deleted, Skipped: len(seen) - deleted}, nil
 }
 
 func (s *Store) DeleteProxy(ctx context.Context, id int64) (bool, error) {
