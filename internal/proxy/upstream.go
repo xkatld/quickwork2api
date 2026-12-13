@@ -121,12 +121,16 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 	conn, resp, err := dialer.DialContext(ctx, wsURL, headers)
 	if err != nil {
 		detail := ""
+		status := 0
 		if resp != nil {
-			detail = fmt.Sprintf(" HTTP %d", resp.StatusCode)
+			status = resp.StatusCode
+			detail = fmt.Sprintf(" HTTP %d", status)
 		}
-		return ChatResult{}, fmt.Errorf("upstream WebSocket dial failed%s: %w", detail, err)
+		return ChatResult{}, &UpstreamError{StatusCode: status, Err: fmt.Errorf("upstream WebSocket dial failed%s: %w", detail, err)}
 	}
 	defer conn.Close()
+	stop_close := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop_close()
 
 	writeMu := &sync.Mutex{}
 	encode := func(v any) ([]byte, error) {
@@ -175,16 +179,12 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 			}
 		}
 	}()
-	go func() {
-		<-ctx.Done()
-		_ = conn.Close()
-	}()
 
-	// Handshake. The AIDP and Gateway paths use different session_connect shapes.
+	var connect map[string]any
 	if gateway {
-		_ = send(map[string]any{"type": "session_connect", "session_id": sess.OutpostID})
+		connect = map[string]any{"type": "session_connect", "session_id": sess.OutpostID}
 	} else {
-		_ = send(map[string]any{
+		connect = map[string]any{
 			"type": "session_connect",
 			"payload": map[string]any{
 				"actor_id":               sess.ActorARN,
@@ -194,14 +194,21 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 				"external_agent_sign_in": 1,
 				"recents_promotion":      1,
 			},
-		})
+		}
 	}
-	_ = send(map[string]any{"type": "federate_status", "payload": map[string]any{}})
+	if err := send(connect); err != nil {
+		return ChatResult{}, fmt.Errorf("send session_connect: %w", err)
+	}
+	if err := send(map[string]any{"type": "federate_status", "payload": map[string]any{}}); err != nil {
+		return ChatResult{}, fmt.Errorf("send federate_status: %w", err)
+	}
 	if in.CreateSession {
-		_ = send(map[string]any{
+		if err := send(map[string]any{
 			"type":    "session_create",
 			"payload": map[string]any{"session_id": threadID, "title": title},
-		})
+		}); err != nil {
+			return ChatResult{}, fmt.Errorf("send session_create: %w", err)
+		}
 	}
 
 	payload := map[string]any{
@@ -354,7 +361,6 @@ func (u *Upstream) dialInfo(sess *Session) (wsURL string, headers http.Header, g
 func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway bool, threadID string, bridgeActive bool, allowedTools map[string]bool, onEvent EventFunc) (ChatResult, error) {
 	var result ChatResult
 	var text strings.Builder
-	sawMessageComplete := false
 	var completeDeadline time.Time
 	eventCounts := make(map[string]int)
 
@@ -487,7 +493,6 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 
 	terminal := map[string]bool{
 		"turn_completed": true,
-		"turn_aborted":   true,
 		"turn_ended":     true,
 		"stream_ended":   true,
 		"chat_complete":  true,
@@ -501,7 +506,7 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 		default:
 		}
 		readWait := 2 * time.Minute
-		if !completeDeadline.IsZero() {
+		if len(pendingFrames) == 0 && !completeDeadline.IsZero() {
 			if remaining := time.Until(completeDeadline); remaining > 0 {
 				readWait = remaining
 			} else {
@@ -516,7 +521,10 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 				if emitErr != nil {
 					return res, emitErr
 				}
-				if text.Len() > 0 || len(toolOrder) > 0 {
+				if ctx.Err() != nil {
+					return res, ctx.Err()
+				}
+				if !completeDeadline.IsZero() {
 					return res, nil
 				}
 				return res, fmt.Errorf("upstream WebSocket read: %w", err)
@@ -531,34 +539,30 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 					frames, err = aidpDecode(data)
 				}
 				if err != nil {
-					log.Printf("upstream frame decode: %v", err)
-					if len(frames) == 0 {
-						res, emitErr := finish()
-						if emitErr != nil {
-							return res, emitErr
-						}
-						return res, err
-					}
+					res, _ := finish()
+					return res, err
 				}
 				pendingFrames = append(pendingFrames, frames...)
 			}
+		}
+		if len(pendingFrames) == 0 {
+			continue
 		}
 		jsonStr := pendingFrames[0]
 		pendingFrames = pendingFrames[1:]
 
 		var env struct {
-			Type      string          `json:"type"`
-			Payload   json.RawMessage `json:"payload"`
-			MessageID string          `json:"message_id"`
-			Message   string          `json:"message"`
-			Code      string          `json:"code"`
-			Error     string          `json:"error"`
-			ErrorCode string          `json:"error_code"`
+			Type    string          `json:"type"`
+			Payload json.RawMessage `json:"payload"`
 		}
 		if err := json.Unmarshal([]byte(jsonStr), &env); err != nil {
 			continue
 		}
 		eventCounts[env.Type]++
+		switch env.Type {
+		case "message_start", "text_delta", "tool_start":
+			completeDeadline = time.Time{}
+		}
 		switch env.Type {
 		case "text_delta":
 			delta := deltaText(env.Payload)
@@ -588,7 +592,6 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 					}
 				}
 			}
-			sawMessageComplete = true
 		case "turn_usage":
 			var p struct {
 				InputTokens      int `json:"input_tokens"`
@@ -689,7 +692,6 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 				return res, err
 			}
 		case "message_complete":
-			sawMessageComplete = true
 			var p struct {
 				ContinuationExpected bool `json:"continuation_expected"`
 				ToolCalls            []struct {
@@ -748,20 +750,9 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 				}
 				completeDeadline = time.Now().Add(grace)
 			}
-		case "error", "session_error", "stream_error", "turn_failed":
+		case "error", "session_error", "stream_error", "turn_failed", "turn_aborted":
 			res, _ := finish()
-			message := env.Message
-			if message == "" {
-				message = env.Error
-			}
-			code := env.Code
-			if code == "" {
-				code = env.ErrorCode
-			}
-			log.Printf("upstream %s error=%q code=%q payload=%s frame=%s",
-				env.Type, message, code,
-				truncateText(string(env.Payload), 1000), truncateText(jsonStr, 1500))
-			return res, fmt.Errorf("upstream %s: %s", env.Type, errorText(env.Payload, message, code))
+			return res, event_error(env.Type, []byte(jsonStr), env.Payload)
 		default:
 			if terminal[env.Type] {
 				return finish()
@@ -769,9 +760,6 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 			if env.Type == "ping" {
 				// Best effort pong; ignore errors.
 				_ = conn.WriteControl(websocket.PongMessage, []byte("pong"), time.Now().Add(3*time.Second))
-			}
-			if sawMessageComplete && env.Type == "session_list" {
-				continue
 			}
 		}
 	}
@@ -803,19 +791,13 @@ func errorText(raw json.RawMessage, fallback, code string) string {
 		var v any
 		if json.Unmarshal(raw, &v) == nil {
 			if s := nestedErrorText(v); s != "" {
-				return s
+				return truncateText(s, 800)
 			}
-			if compact, err := json.Marshal(v); err == nil && len(compact) > 0 {
-				return truncateText(string(compact), 800)
-			}
-		}
-		if s := strings.TrimSpace(string(raw)); s != "" {
-			return truncateText(s, 800)
 		}
 	}
 	for _, s := range []string{fallback, code} {
 		if strings.TrimSpace(s) != "" {
-			return s
+			return truncateText(s, 800)
 		}
 	}
 	return "unknown upstream error"

@@ -62,6 +62,10 @@ func (m *Manager) lockFor(id int64) *sync.Mutex {
 // are refreshed before the account is returned. Accounts whose refresh fails
 // are skipped so one broken login does not take the proxy down.
 func (m *Manager) Next(ctx context.Context) (*store.Account, error) {
+	return m.NextEligible(ctx, nil, nil)
+}
+
+func (m *Manager) NextEligible(ctx context.Context, excluded, tried map[int64]bool) (*store.Account, error) {
 	list, err := m.store.Enabled(ctx)
 	if err != nil {
 		return nil, err
@@ -71,21 +75,30 @@ func (m *Manager) Next(ctx context.Context) (*store.Account, error) {
 	}
 	start := int(m.next.Add(1)-1) % len(list)
 	var errs []string
-	for i := range len(list) {
+	for i := range 2 * len(list) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		a := &list[(start+i)%len(list)]
+		if excluded[a.ID] || tried[a.ID] != (i >= len(list)) {
+			continue
+		}
 		usable, err := m.ensureFresh(ctx, a)
 		if err != nil {
 			_ = m.store.SetError(ctx, a.ID, err.Error())
-			errs = append(errs, fmt.Sprintf("account %d (%s): %v", a.ID, a.Email, err))
+			if excluded != nil {
+				excluded[a.ID] = true
+			}
+			errs = append(errs, fmt.Sprintf("account %d refresh failed", a.ID))
 			continue
 		}
 		if err := m.store.MarkUsed(ctx, usable.ID); err != nil {
 			return nil, err
 		}
 		return usable, nil
+	}
+	if len(errs) == 0 {
+		return nil, ErrNoAccounts
 	}
 	return nil, fmt.Errorf("no usable account: %s", strings.Join(errs, "; "))
 }
@@ -300,17 +313,29 @@ func (m *Manager) recordBackoff(id int64, now time.Time) {
 	m.backoff[id] = b
 }
 
-// RefreshOne forces a refresh of one account.
 func (m *Manager) RefreshOne(ctx context.Context, id int64) (*store.Account, error) {
+	return m.refresh_account(ctx, id, nil)
+}
+
+func (m *Manager) RefreshRejected(ctx context.Context, rejected *store.Account) (*store.Account, error) {
+	return m.refresh_account(ctx, rejected.ID, rejected)
+}
+
+func (m *Manager) refresh_account(ctx context.Context, id int64, rejected *store.Account) (*store.Account, error) {
+	lock := m.lockFor(id)
+	lock.Lock()
+	defer lock.Unlock()
 	a, err := m.store.Get(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	lock := m.lockFor(id)
-	lock.Lock()
-	defer lock.Unlock()
-	if a, err = m.store.Get(ctx, id); err != nil {
-		return nil, err
+	if rejected != nil {
+		if a.Disabled {
+			return nil, ErrNoAccounts
+		}
+		if a.JWT() != rejected.JWT() && a.JWT() != "" {
+			return a, nil
+		}
 	}
 	refreshed, err := m.refreshLocked(ctx, a)
 	if err != nil {
@@ -350,6 +375,10 @@ func (m *Manager) RefreshAll(ctx context.Context) ([]RefreshResult, error) {
 		results = append(results, RefreshResult{Account: refreshed, Err: err})
 	}
 	return results, nil
+}
+
+func (m *Manager) ReportSuccess(ctx context.Context, id int64) {
+	_ = m.store.SetError(ctx, id, "")
 }
 
 // ReportFailure records an upstream failure for an account.

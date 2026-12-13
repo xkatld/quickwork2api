@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/url"
 	"strings"
+	"time"
 
 	"quickwork-openai/internal/store"
 )
@@ -83,12 +84,11 @@ func RefreshWithProxy(ctx context.Context, a *store.Account, proxyURL string) (*
 		AWSAccountID: out.AWSAccountID,
 		AccountName:  out.AccountName,
 	}
-	if strings.TrimSpace(out.ActorARN) == "" && strings.TrimSpace(out.Email) == "" {
-		d := discovery{
-			TenantURL: out.TenantURL,
-			Region:    out.Region,
-		}
-		if fetched, infoErr := fetchUserInfoWithProxy(ctx, proxyURL, provider, out.BuildStage, d, out.TenantURL, t.AccessToken); infoErr == nil {
+	if strings.TrimSpace(out.TenantURL) != "" {
+		d := discovery{TenantURL: out.TenantURL, Region: out.Region}
+		profile_ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if fetched, infoErr := fetchUserInfoWithProxy(profile_ctx, proxyURL, provider, out.BuildStage, d, out.TenantURL, t.AccessToken); infoErr == nil {
 			info = fetched
 		}
 	}

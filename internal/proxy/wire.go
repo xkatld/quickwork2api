@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"math"
 	"strings"
 )
@@ -381,14 +382,17 @@ func aidpEncode(jsonStr string) []byte {
 }
 
 func aidpDecode(data []byte) ([]string, error) {
-	msgs, _, err := eventStreamDecodeAll(data)
+	msgs, consumed, err := eventStreamDecodeAll(data)
+	if err == nil && consumed < len(data) {
+		err = io.ErrUnexpectedEOF
+	}
 	if len(msgs) == 0 {
 		// Some servers may answer with a plain JSON text frame.
 		var probe map[string]any
 		if json.Unmarshal(data, &probe) == nil {
 			return []string{string(data)}, nil
 		}
-		return nil, fmt.Errorf("decode AIDP event-stream: %v", err)
+		return nil, fmt.Errorf("decode AIDP event-stream: %w", err)
 	}
 	out := make([]string, 0, len(msgs))
 	var firstErr error
@@ -400,7 +404,7 @@ func aidpDecode(data []byte) ([]string, error) {
 			}
 			detail := headerString(msg.Headers, ":error-message")
 			if firstErr == nil {
-				firstErr = fmt.Errorf("upstream error [%s] %s", code, detail)
+				firstErr = &UpstreamError{Code: code, Err: fmt.Errorf("upstream error [%s] %s", code, detail)}
 			}
 			continue
 		}
@@ -428,7 +432,7 @@ func aidpDecode(data []byte) ([]string, error) {
 		}
 		out = append(out, string(inner))
 	}
-	if len(out) == 0 && firstErr == nil {
+	if firstErr == nil {
 		firstErr = err
 	}
 	return out, firstErr
@@ -453,9 +457,12 @@ func gatewayEncode(jsonStr string) []byte {
 }
 
 func gatewayDecode(data []byte) ([]string, error) {
-	msgs, _, err := eventStreamDecodeAll(data)
+	msgs, consumed, err := eventStreamDecodeAll(data)
+	if err == nil && consumed < len(data) {
+		err = io.ErrUnexpectedEOF
+	}
 	if len(msgs) == 0 {
-		return nil, fmt.Errorf("decode gateway event-stream: %v", err)
+		return nil, fmt.Errorf("decode gateway event-stream: %w", err)
 	}
 	out := make([]string, 0, len(msgs))
 	var firstErr error
@@ -467,7 +474,7 @@ func gatewayDecode(data []byte) ([]string, error) {
 			}
 			detail := headerString(msg.Headers, ":error-message")
 			if firstErr == nil {
-				firstErr = fmt.Errorf("upstream error [%s] %s", code, detail)
+				firstErr = &UpstreamError{Code: code, Err: fmt.Errorf("upstream error [%s] %s", code, detail)}
 			}
 			continue
 		}
@@ -496,7 +503,7 @@ func gatewayDecode(data []byte) ([]string, error) {
 			}
 		}
 	}
-	if len(out) == 0 && firstErr == nil {
+	if firstErr == nil {
 		firstErr = err
 	}
 	return out, firstErr
