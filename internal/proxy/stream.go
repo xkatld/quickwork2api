@@ -2,10 +2,15 @@ package proxy
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
 )
+
+const firstOutputLimit = 60 * time.Second
+
+var errFirstOutputTimeout = fmt.Errorf("no visible output within %s: %w", firstOutputLimit, context.DeadlineExceeded)
 
 type streamBuffer struct {
 	prefix  strings.Builder

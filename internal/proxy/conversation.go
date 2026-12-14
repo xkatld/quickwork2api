@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
@@ -13,7 +14,8 @@ import (
 )
 
 type conversation struct {
-	mu            sync.Mutex
+	gate          chan struct{}
+	refs          int
 	threadID      string
 	accountID     int64
 	messages      []Message
@@ -77,21 +79,20 @@ func newConversationStore(ttl time.Duration, max int) *conversationStore {
 	return &conversationStore{entries: make(map[string]*conversation), ttl: ttl, max: max}
 }
 
-// acquire locks one conversation for the duration of a request. Expired and
-// least-recently-used conversations are dropped first. The store lock is
-// released before waiting on a conversation so one busy chat cannot stall
-// unrelated conversations.
-func (s *conversationStore) acquire(key string) *conversation {
+func (s *conversationStore) acquire(ctx context.Context, key string) (*conversation, error) {
 	s.mu.Lock()
 	for k, c := range s.entries {
-		if c.idle() > s.ttl {
+		if c.refs == 0 && c.idle() > s.ttl {
 			delete(s.entries, k)
 		}
 	}
-	if len(s.entries) >= s.max {
+	if s.entries[key] == nil && len(s.entries) >= s.max {
 		var oldestKey string
 		var oldest time.Time
 		for k, c := range s.entries {
+			if c.refs != 0 {
+				continue
+			}
 			used := time.Unix(0, c.lastUsed.Load())
 			if oldestKey == "" || used.Before(oldest) {
 				oldestKey, oldest = k, used
@@ -103,19 +104,38 @@ func (s *conversationStore) acquire(key string) *conversation {
 	}
 	c := s.entries[key]
 	if c == nil {
-		c = &conversation{}
+		c = &conversation{gate: make(chan struct{}, 1)}
 		s.entries[key] = c
 	}
+	// A shared first prompt is a reuse hint, not an explicit thread.
+	if c.refs > 0 && strings.HasPrefix(key, "c:") {
+		s.mu.Unlock()
+		return nil, nil
+	}
+	c.refs++
 	s.mu.Unlock()
 
-	c.mu.Lock()
-	c.touch()
-	return c
+	select {
+	case c.gate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			s.release(c)
+			return nil, err
+		}
+		return c, nil
+	case <-ctx.Done():
+		s.mu.Lock()
+		c.refs--
+		s.mu.Unlock()
+		return nil, ctx.Err()
+	}
 }
 
 func (s *conversationStore) release(c *conversation) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	c.touch()
-	c.mu.Unlock()
+	c.refs--
+	<-c.gate
 }
 
 func toolSignature(bridgeActive bool, allowedTools map[string]bool) string {
@@ -148,6 +168,8 @@ func conversationKey(r *http.Request, req *ChatRequest, fullSystemPrompt string,
 	h.Write([]byte(r.Header.Get("X-Api-Key")))
 	h.Write([]byte{0})
 	h.Write([]byte(sig))
+	h.Write([]byte{0})
+	h.Write([]byte(strings.ToLower(strings.TrimSpace(req.Model))))
 	h.Write([]byte{0})
 	h.Write([]byte(fullSystemPrompt))
 	for _, m := range req.Messages {

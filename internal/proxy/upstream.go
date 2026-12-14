@@ -513,16 +513,18 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 			return res, ctx.Err()
 		default:
 		}
-		readWait := 2 * time.Minute
-		if len(pendingFrames) == 0 && !completeDeadline.IsZero() {
-			if remaining := time.Until(completeDeadline); remaining > 0 {
-				readWait = remaining
-			} else {
-				return finish()
-			}
-		}
 		if len(pendingFrames) == 0 {
-			_ = conn.SetReadDeadline(time.Now().Add(readWait))
+			deadline, ok := ctx.Deadline()
+			if !ok {
+				deadline = time.Now().Add(2 * time.Minute)
+			}
+			if !completeDeadline.IsZero() && completeDeadline.Before(deadline) {
+				if !time.Now().Before(completeDeadline) {
+					return finish()
+				}
+				deadline = completeDeadline
+			}
+			_ = conn.SetReadDeadline(deadline)
 			msgType, data, err := conn.ReadMessage()
 			if err != nil {
 				res, emitErr := finish()
@@ -531,6 +533,9 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 				}
 				if ctx.Err() != nil {
 					return res, ctx.Err()
+				}
+				if limit, ok := ctx.Deadline(); ok && !time.Now().Before(limit) {
+					return res, context.DeadlineExceeded
 				}
 				if !completeDeadline.IsZero() {
 					return res, nil

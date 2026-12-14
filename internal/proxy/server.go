@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"quickwork-openai/internal/accounts"
@@ -66,7 +67,8 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) withCORS(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Api-Key, X-Thread-Id, X-Conversation-Id")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Api-Key, X-Thread-Id, X-Conversation-Id, X-Quickwork-Keepalive")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Request-Id")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -152,12 +154,38 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	toolSig := toolSignature(bridgeActive, allowedTools)
 
 	debug := debug_from(r.Context())
+	startedAt := time.Now()
+	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.RequestTimeout.Duration())
+	defer cancel()
+	ctx, cancelFirst := context.WithCancelCause(ctx)
+	firstTimer := time.AfterFunc(firstOutputLimit, func() { cancelFirst(errFirstOutputTimeout) })
+	defer firstTimer.Stop()
+	id := "chatcmpl-" + strings.ReplaceAll(uuid(), "-", "")
+	if debug != nil {
+		id = debug.id
+	}
+	w.Header().Set("X-Request-Id", id)
 	conv := &conversation{}
 	reuse := s.cfg.SessionReuse && debug == nil
 	if reuse {
-		conv = s.sessions.acquire(conversationKey(r, &req, systemPromptText, bridgeActive, allowedTools))
-		defer s.sessions.release(conv)
+		cached, err := s.sessions.acquire(ctx, conversationKey(r, &req, systemPromptText, bridgeActive, allowedTools))
+		if err != nil {
+			log.Printf("chat %s queue ended model=%s elapsed=%s error=%v", id, model, time.Since(startedAt), context.Cause(ctx))
+			if context.Cause(ctx) == errFirstOutputTimeout {
+				writeOpenAIError(w, http.StatusGatewayTimeout, "upstream_timeout", errFirstOutputTimeout.Error())
+			} else if r.Context().Err() == nil {
+				writeOpenAIError(w, http.StatusGatewayTimeout, "session_timeout", "timed out waiting for conversation")
+			}
+			return
+		}
+		if cached == nil {
+			reuse = false
+		} else {
+			conv = cached
+			defer s.sessions.release(conv)
+		}
 	}
+	queueTime := time.Since(startedAt)
 
 	fullImages, err := extractImages(req.Messages)
 	if err != nil {
@@ -180,13 +208,8 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.RequestTimeout.Duration())
-	defer cancel()
-
 	threadID := strings.TrimSpace(r.Header.Get("X-Thread-Id"))
-	id := "chatcmpl-" + strings.ReplaceAll(uuid(), "-", "")
 	if debug != nil {
-		id = debug.id
 		threadID = ""
 	}
 	created := time.Now().Unix()
@@ -208,13 +231,12 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		in.CreateSession = false
 	}
 
-	startedAt := time.Now()
 	requestedModel := strings.TrimSpace(req.Model)
 	if requestedModel == "" {
 		requestedModel = "(default)"
 	}
-	log.Printf("chat %s start model=%s upstream_model=%s stream=%t messages=%d prompt_chars=%d system_chars=%d reuse=%t thread=%q",
-		id, requestedModel, model, req.Stream, len(req.Messages), len(promptText), len(systemPromptText), resume, in.ThreadID)
+	log.Printf("chat %s start model=%q upstream_model=%s stream=%t messages=%d prompt_chars=%d system_chars=%d reuse=%t queue=%s timeout=%s",
+		id, requestedModel, model, req.Stream, len(req.Messages), len(promptText), len(systemPromptText), resume, queueTime.Round(time.Millisecond), s.cfg.RequestTimeout.Duration())
 
 	resetToFullSession := func() {
 		conv.reset()
@@ -235,6 +257,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	controller := http.NewResponseController(w)
+	var writeMu sync.Mutex
+	jsonHeartbeat := !req.Stream && debug == nil && ok && r.Header.Get("X-Quickwork-Keepalive") == "1"
+	lastWrite := time.Now()
 	started := false
 	write_failed := false
 	write_frame := func(prefix string, body []byte) {
@@ -249,11 +274,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			write_failed = true
 			cancel()
 		}
-	}
-	write_data := func(body []byte) { write_frame("data: ", body) }
-	writeRaw := func(payload map[string]any) {
-		body, _ := json.Marshal(payload)
-		write_data(body)
+		lastWrite = time.Now()
 	}
 	committed := false
 	commit := func() {
@@ -261,7 +282,11 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		committed = true
-		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		if jsonHeartbeat {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		} else {
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		}
 		w.Header().Set("Cache-Control", "no-cache, no-transform")
 		w.Header().Set("Connection", "keep-alive")
 		w.Header().Set("X-Accel-Buffering", "no")
@@ -270,15 +295,34 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusOK)
 	}
+	write_data := func(body []byte) {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		commit()
+		write_frame("data: ", body)
+	}
+	writeRaw := func(payload map[string]any) {
+		body, _ := json.Marshal(payload)
+		write_data(body)
+	}
 	stop_waiting := func() {}
-	if req.Stream {
+	if req.Stream || jsonHeartbeat {
 		stop_waiting = wait_heartbeat(ctx, func() {
+			writeMu.Lock()
+			defer writeMu.Unlock()
+			if time.Since(lastWrite) < 5*time.Second {
+				return
+			}
 			if debug != nil {
 				_ = debug.event("heartbeat", []byte("{}"))
 				return
 			}
 			commit()
-			write_frame(": ", []byte("keep-alive"))
+			if jsonHeartbeat {
+				write_frame("", nil)
+			} else {
+				write_frame(": ", []byte("keep-alive"))
+			}
 		})
 		defer stop_waiting()
 	}
@@ -286,9 +330,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		if started {
 			return
 		}
-		stop_waiting()
 		started = true
-		commit()
 		writeRaw(map[string]any{
 			"id":      id,
 			"object":  "chat.completion.chunk",
@@ -318,39 +360,31 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			}},
 		})
 	}
-	writeStreamError := func(message string) {
-		writePayload(map[string]any{"error": map[string]any{
-			"message": message,
-			"type":    "upstream_error",
-			"code":    "upstream_error",
-		}})
-	}
 
 	var res ChatResult
 	var text string
 	var outTools []ToolCall
 	run := func(sess *Session) (bool, error) {
-		var stream_filter *streamToolFilter
-		var emit EventFunc
+		stream_filter := newStreamToolFilter()
 		var buffer streamBuffer
-		if req.Stream {
-			buffer.emit = func(delta string) {
+		buffer.emit = func(delta string) {
+			firstTimer.Stop()
+			if req.Stream && ctx.Err() == nil {
 				writeChunk(map[string]any{"content": delta}, nil)
-				if debug != nil && !write_failed {
+				if debug != nil && ctx.Err() == nil {
 					debug.record_sent(len(delta))
 				}
 			}
-			stream_filter = newStreamToolFilter()
-			emit = func(ev StreamEvent) error {
-				if ev.Type == "text" {
-					buffer.push(stream_filter.push(ev.Text))
-				}
-				return ctx.Err()
+		}
+		emit := func(ev StreamEvent) error {
+			if ev.Type == "text" && (req.Stream || !buffer.started) {
+				buffer.push(stream_filter.push(ev.Text))
 			}
+			return ctx.Err()
 		}
 		var attempt_err error
 		res, attempt_err = s.upstream.Chat(ctx, sess, in, emit)
-		if req.Stream && attempt_err == nil {
+		if attempt_err == nil && (req.Stream || !buffer.started) {
 			buffer.push(stream_filter.flush())
 		}
 		if attempt_err != nil {
@@ -373,21 +407,45 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		if !started && len(outTools) == 0 && (req.Stream || !hasVisibleText(text)) {
 			return false, ErrEmptyResponse
 		}
+		firstTimer.Stop()
 		return started, nil
 	}
 	usedAccount, attempts, lastErr := s.run_chat(ctx, id, pinned, &in, resetToFullSession, run)
+	firstTimer.Stop()
+	if context.Cause(ctx) == errFirstOutputTimeout {
+		lastErr = errFirstOutputTimeout
+	}
 	stop_waiting()
+	writeResult := func(status int, payload any) {
+		if committed {
+			_ = json.NewEncoder(w).Encode(payload)
+		} else {
+			writeJSON(w, status, payload)
+		}
+	}
 	if lastErr != nil {
 		debug.problem("failed", attempts, lastErr, STOP)
 		conv.reset()
-		if !committed {
+		switch {
+		case r.Context().Err() != nil:
+			log.Printf("chat %s downstream_closed elapsed=%s attempts=%d", id, time.Since(startedAt), attempts)
+			return
+		case write_failed:
+			log.Printf("chat %s downstream_write_failed elapsed=%s attempts=%d", id, time.Since(startedAt), attempts)
+			return
+		case ctx.Err() == context.DeadlineExceeded:
+			log.Printf("chat %s request_timeout elapsed=%s attempts=%d", id, time.Since(startedAt), attempts)
+		}
+		if !committed || !req.Stream {
 			status, code := chat_error_status(lastErr)
 			logChatDone(id, startedAt, in, usedAccount, attempts, "failed", "", res.Usage, 0, lastErr)
-			writeOpenAIError(w, status, code, lastErr.Error())
+			writeResult(status, errorBody(code, lastErr.Error()))
 			return
 		}
 		logChatDone(id, startedAt, in, usedAccount, attempts, "failed", "", res.Usage, 0, lastErr)
-		writeStreamError(lastErr.Error())
+		_, code := chat_error_status(lastErr)
+		write_data_body, _ := json.Marshal(errorBody(code, lastErr.Error()))
+		write_data(write_data_body)
 		write_data([]byte("[DONE]"))
 		return
 	}
@@ -411,7 +469,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			message["tool_calls"] = outTools
 		}
 		logChatDone(id, startedAt, in, usedAccount, attempts, "ok", finish, res.Usage, len(outTools), nil)
-		writeJSON(w, http.StatusOK, map[string]any{
+		writeResult(http.StatusOK, map[string]any{
 			"id": id, "object": "chat.completion", "created": created, "model": model,
 			"choices": []map[string]any{{"index": 0, "message": message, "finish_reason": finish}},
 			"usage":   usageMap(res.Usage),
@@ -534,11 +592,15 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 func writeOpenAIError(w http.ResponseWriter, status int, code, message string) {
-	writeJSON(w, status, map[string]any{
+	writeJSON(w, status, errorBody(code, message))
+}
+
+func errorBody(code, message string) map[string]any {
+	return map[string]any{
 		"error": map[string]any{
 			"message": message,
 			"type":    code,
 			"code":    code,
 		},
-	})
+	}
 }
