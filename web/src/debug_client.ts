@@ -1,4 +1,5 @@
 export const STAGES = {
+  upstream_event: '上游事件',
   request: '收到请求', account: '选择账号', connect: '连接上游', connected: '连接成功',
   sent: '已发送', first_event: '首个事件', first_text: '上游首字', retry: '重试',
   refresh: '刷新凭据', reset: '重置会话', failed: '请求失败', complete: '请求完成'
@@ -9,7 +10,21 @@ export const ACTIONS = {
   new_session: '新建会话', correct_tool: '修正工具调用', stop: '停止'
 }
 
+export const EVENTS = {
+  session_established: '会话已建立', connected: '上游已就绪', status: '更新状态',
+  federate_auth_status: '认证状态', session_created: '已创建会话', message_start: '消息开始',
+  task_list_update: '任务列表更新', runs_updated: '运行状态更新', title_generated: '生成标题',
+  session_summary_updated: '会话摘要更新', keepalive: '上游保活', ping: '上游心跳',
+  thinking_delta: '生成中', text_delta: '文本增量', text_complete: '完整文本', message_complete: '消息完成',
+  tool_start: '启动工具', tool_progress: '工具运行中', tool_arguments: '工具参数就绪', tool_result: '工具返回结果',
+  tool_call: '调用工具', tool_complete: '工具完成', turn_usage: '用量报告', turn_completed: '回合结束',
+  turn_aborted: '回合中止', artifacts_saved: '保存生成文件', run_artifacts_saved: '运行文件已保存',
+  invalid_json: '事件解析失败', empty_delta: '文本字段为空或格式未识别', error: '上游错误',
+  session_error: '会话错误', stream_error: '流错误', turn_failed: '回合失败', other: '其他事件'
+}
+
 const SERVER_ERRORS = {
+  first_output_timeout: '60 秒内未收到有效正文。',
   invalid_api_key: '推理密钥无效，请检查密钥是否正确且已启用。',
   invalid_request_error: '请求参数无效，请检查模型和输入。',
   upstream_session_unavailable: '没有可用会话，请检查账号状态。',
@@ -42,6 +57,7 @@ type ErrorCode = keyof typeof ERRORS
 
 export interface DebugTrace {
   stage: keyof typeof STAGES
+  event?: keyof typeof EVENTS
   ms: number
   attempt?: number
   account_id?: number
@@ -124,6 +140,7 @@ function read_trace(data: Record<string, unknown>): DebugTrace {
   if (!allowed(STAGES, data.stage) || ms === undefined) throw new InvalidEvent()
   return {
     stage: data.stage, ms, attempt: count(data.attempt), account_id: count(data.account_id),
+    event: allowed(EVENTS, data.event) ? data.event : undefined,
     proxy_id: count(data.proxy_id), status: count(data.status), bytes: count(data.bytes),
     count: count(data.count), action: allowed(ACTIONS, data.action) ? data.action : undefined,
     code: allowed(SERVER_ERRORS, data.code) ? data.code : undefined
@@ -260,6 +277,9 @@ export async function run_debug(
       if (!data || typeof data !== 'object' || Array.isArray(data)) throw new InvalidEvent()
       if (event === 'trace') {
         const trace = read_trace(data)
+        if (trace.stage === 'request' && typeof data.request_id === 'string' && /^chatcmpl-[a-f0-9]{32}$/i.test(data.request_id)) {
+          run.request_id = data.request_id
+        }
         run.trace = [...run.trace, trace]
         if (trace.stage === 'first_text') run.first_text_ms = trace.ms
         if (trace.stage === 'failed') run.error = trace.code ?? run.error ?? 'request_failed'

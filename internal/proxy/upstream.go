@@ -365,6 +365,8 @@ func (u *Upstream) dialInfo(sess *Session) (wsURL string, headers http.Header, g
 func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway bool, threadID string, bridgeActive bool, allowedTools map[string]bool, onEvent EventFunc) (ChatResult, error) {
 	var result ChatResult
 	var text strings.Builder
+	var leading strings.Builder
+	messageStart := 0
 	var completeDeadline time.Time
 	eventCounts := make(map[string]int)
 
@@ -505,6 +507,7 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 	debug := debug_from(ctx)
 	if debug != nil {
 		debug.timings = streamTimings{}
+		debug.events = nil
 	}
 	for {
 		select {
@@ -569,8 +572,10 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 			Payload json.RawMessage `json:"payload"`
 		}
 		if err := json.Unmarshal([]byte(jsonStr), &env); err != nil {
+			debug.recordEvent("invalid_json")
 			continue
 		}
+		debug.recordEvent(env.Type)
 		if len(eventCounts) == 0 {
 			debug.trace(debugEvent{Stage: "first_event", Bytes: len(jsonStr)})
 		}
@@ -583,37 +588,42 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 			completeDeadline = time.Time{}
 		}
 		switch env.Type {
-		case "text_delta":
+		case "message_start":
+			messageStart = text.Len()
+			leading.Reset()
+		case "text_delta", "text_complete":
+			complete := env.Type == "text_complete"
 			delta := deltaText(env.Payload)
 			if delta == "" {
 				if debug != nil {
 					debug.timings.EmptyDeltas++
+					debug.recordEvent("empty_delta")
 				}
 				continue
 			}
-			debug.record_text(delta, false)
+			if complete {
+				// A completion is a snapshot. Never duplicate a prefix already streamed.
+				prefix := text.String()[messageStart:]
+				if !strings.HasPrefix(delta, prefix) || len(delta) == len(prefix) {
+					continue
+				}
+				delta = delta[len(prefix):]
+				leading.Reset()
+			}
+			if text.Len() == messageStart {
+				if !hasVisibleText(delta) {
+					leading.WriteString(delta)
+					continue
+				}
+				delta = leading.String() + delta
+				leading.Reset()
+			}
+			debug.record_text(delta, complete)
 			text.WriteString(delta)
 			if onEvent != nil {
 				if err := onEvent(StreamEvent{Type: "text", Text: delta}); err != nil {
 					res, _ := finish()
 					return res, err
-				}
-			}
-		case "text_complete":
-			if text.Len() == 0 {
-				var p struct {
-					Text string `json:"text"`
-				}
-				_ = json.Unmarshal(env.Payload, &p)
-				if p.Text != "" {
-					debug.record_text(p.Text, true)
-					text.WriteString(p.Text)
-					if onEvent != nil {
-						if err := onEvent(StreamEvent{Type: "text", Text: p.Text}); err != nil {
-							res, _ := finish()
-							return res, err
-						}
-					}
 				}
 			}
 		case "turn_usage":
@@ -798,14 +808,23 @@ func deltaText(raw json.RawMessage) string {
 		return s
 	}
 	var p struct {
-		Delta string `json:"delta"`
-		Text  string `json:"text"`
+		Delta json.RawMessage `json:"delta"`
+		Text  string          `json:"text"`
 	}
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return ""
 	}
-	if p.Delta != "" {
-		return p.Delta
+	if len(p.Delta) > 0 {
+		if json.Unmarshal(p.Delta, &s) == nil && s != "" {
+			return s
+		}
+		var nested struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(p.Delta, &nested) == nil && (nested.Type == "text_delta" || nested.Type == "text") {
+			return nested.Text
+		}
 	}
 	return p.Text
 }

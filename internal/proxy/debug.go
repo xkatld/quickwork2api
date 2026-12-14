@@ -27,6 +27,7 @@ type debugEvent struct {
 	Action    string `json:"action,omitempty"`
 	Bytes     int    `json:"bytes,omitempty"`
 	Count     int    `json:"count,omitempty"`
+	Event     string `json:"event,omitempty"`
 }
 
 type timingSample struct {
@@ -60,6 +61,26 @@ type debugWriter struct {
 	count      int
 	size       int
 	timings    streamTimings
+	events     map[string]int
+}
+
+func (d *debugWriter) recordEvent(kind string) {
+	if d == nil {
+		return
+	}
+	switch kind {
+	case "session_established", "connected", "status", "federate_auth_status", "session_created", "message_start", "task_list_update", "runs_updated", "title_generated", "session_summary_updated", "keepalive", "ping", "thinking_delta", "text_delta", "text_complete", "message_complete", "tool_start", "tool_progress", "tool_arguments", "tool_result", "tool_call", "tool_complete", "turn_usage", "turn_completed", "turn_aborted", "artifacts_saved", "run_artifacts_saved", "invalid_json", "empty_delta", "error", "session_error", "stream_error", "turn_failed":
+	default:
+		kind = "other"
+	}
+	if d.events == nil {
+		d.events = make(map[string]int)
+	}
+	d.events[kind]++
+	n := d.events[kind]
+	if n == 1 || (d.timings.FirstMS == nil && n%5 == 0 && n <= 25) {
+		d.trace(debugEvent{Stage: "upstream_event", Event: kind, Count: n})
+	}
 }
 
 func (d *debugWriter) record_text(delta string, complete bool) {
@@ -112,7 +133,8 @@ func (d *debugWriter) trace(e debugEvent) {
 	}
 	if !d.requested {
 		d.requested = true
-		_ = d.event("trace", []byte(`{"stage":"request","ms":0}`))
+		data, _ := json.Marshal(map[string]any{"stage": "request", "ms": 0, "request_id": d.id})
+		_ = d.event("trace", data)
 	}
 	e.MS = time.Since(d.start).Milliseconds()
 	if e.Stage == "failed" {
@@ -177,6 +199,8 @@ func (d *debugWriter) problem(stage string, attempts int, err error, decision Re
 		status = upstream.StatusCode
 	}
 	switch {
+	case errors.Is(err, errFirstOutputTimeout):
+		code = "first_output_timeout"
 	case errors.Is(err, ErrEmptyResponse):
 		code = "empty_response"
 	case errors.Is(err, context.Canceled):

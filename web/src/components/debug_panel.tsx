@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { Activity, Download, Eraser, FileText, MessageSquareText, Play, Radio, RotateCw, Square } from 'lucide-react'
 import { ApiError, get_overview } from '../api_client'
-import { ACTIONS, ERRORS, STAGES, export_debug, run_debug } from '../debug_client'
+import { ACTIONS, ERRORS, EVENTS, STAGES, export_debug, run_debug } from '../debug_client'
 import type { DebugInput, DebugRun, DebugTrace } from '../debug_client'
 import '../styles/debug.css'
 
@@ -169,6 +169,7 @@ function DebugResponse({ run }: { run: DebugRun | null }) {
 
 function trace_details(item: DebugTrace) {
   return [
+    item.event && EVENTS[item.event],
     item.attempt != null && `第 ${item.attempt} 次尝试`,
     item.account_id != null && `账号 ${item.account_id}`,
     item.proxy_id != null && `代理 ${item.proxy_id}`,
