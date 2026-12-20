@@ -38,6 +38,7 @@ func retry_server(t *testing.T, account store.Account) *Server {
 func TestChatRecovery(t *testing.T) {
 	const partial = `{"type":"text_delta","payload":{"delta":"partial"}}`
 	const done = `{"type":"turn_completed"}`
+	const idle = `{"type":"error","payload":{"code":"IDLE_TIMEOUT"}}`
 	for _, tc := range []struct {
 		name     string
 		stream   bool
@@ -50,6 +51,8 @@ func TestChatRecovery(t *testing.T) {
 		{"space", true, []string{`{"type":"text_delta","payload":" \u200b"}`, done}, 200, 2, "recovered"},
 		{"early_disconnect", false, []string{partial}, 200, 2, "recovered"},
 		{"late_disconnect", true, []string{partial}, 200, 1, "upstream_error"},
+		{"idle_after_text", true, []string{partial, idle}, 200, 1, "upstream_idle_timeout"},
+		{"idle_nonstream", false, []string{partial, idle}, 504, 1, "upstream_idle_timeout"},
 		{"aborted", false, []string{partial, `{"type":"turn_aborted"}`}, 502, 1, "turn_aborted"},
 		{"throttled", true, []string{`{"type":"error","payload":{"status_code":429}}`}, 200, 2, "recovered"},
 		{"bad_request", true, []string{`{"type":"turn_failed","payload":{"error_code":"ValidationException"}}`}, 400, 1, "invalid_request_error"},

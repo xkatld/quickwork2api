@@ -41,9 +41,7 @@ func NewServerWithStore(cfg *config.Config, mgr *accounts.Manager, st *store.Sto
 		sessions: newConversationStore(cfg.SessionTTL.Duration(), 256),
 	}
 	if st != nil && cfg.Admin.Enabled {
-		h := admin.NewHandler(cfg, st, mgr)
-		h.DebugChat = s.debug_chat
-		s.admin = h
+		s.admin = admin.NewHandler(cfg, st, mgr)
 	}
 	return s
 }
@@ -153,27 +151,20 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	toolSig := toolSignature(bridgeActive, allowedTools)
 
-	debug := debug_from(r.Context())
 	startedAt := time.Now()
 	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.RequestTimeout.Duration())
 	defer cancel()
-	ctx, cancelFirst := context.WithCancelCause(ctx)
-	firstTimer := time.AfterFunc(firstOutputLimit, func() { cancelFirst(errFirstOutputTimeout) })
-	defer firstTimer.Stop()
 	id := "chatcmpl-" + strings.ReplaceAll(uuid(), "-", "")
-	if debug != nil {
-		id = debug.id
-	}
 	w.Header().Set("X-Request-Id", id)
 	conv := &conversation{}
-	reuse := s.cfg.SessionReuse && debug == nil
+	reuse := s.cfg.SessionReuse
 	if reuse {
-		cached, err := s.sessions.acquire(ctx, conversationKey(r, &req, systemPromptText, bridgeActive, allowedTools))
+		queue_ctx, stop_queue := context.WithTimeout(ctx, s.cfg.QueueTimeout.Duration())
+		cached, err := s.sessions.acquire(queue_ctx, conversationKey(r, &req, systemPromptText, bridgeActive, allowedTools))
+		stop_queue()
 		if err != nil {
-			log.Printf("chat %s queue ended model=%s elapsed=%s error=%v", id, model, time.Since(startedAt), context.Cause(ctx))
-			if context.Cause(ctx) == errFirstOutputTimeout {
-				writeOpenAIError(w, http.StatusGatewayTimeout, "upstream_timeout", errFirstOutputTimeout.Error())
-			} else if r.Context().Err() == nil {
+			log.Printf("chat %s queue ended model=%s elapsed=%s error=%v", id, model, time.Since(startedAt), err)
+			if r.Context().Err() == nil {
 				writeOpenAIError(w, http.StatusGatewayTimeout, "session_timeout", "timed out waiting for conversation")
 			}
 			return
@@ -209,9 +200,6 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	threadID := strings.TrimSpace(r.Header.Get("X-Thread-Id"))
-	if debug != nil {
-		threadID = ""
-	}
 	created := time.Now().Unix()
 	in := ChatInput{
 		Prompt:        promptText,
@@ -258,7 +246,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	controller := http.NewResponseController(w)
 	var writeMu sync.Mutex
-	jsonHeartbeat := !req.Stream && debug == nil && ok && r.Header.Get("X-Quickwork-Keepalive") == "1"
+	jsonHeartbeat := !req.Stream && ok && r.Header.Get("X-Quickwork-Keepalive") == "1"
 	lastWrite := time.Now()
 	started := false
 	write_failed := false
@@ -313,10 +301,6 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			if time.Since(lastWrite) < 5*time.Second {
 				return
 			}
-			if debug != nil {
-				_ = debug.event("heartbeat", []byte("{}"))
-				return
-			}
 			commit()
 			if jsonHeartbeat {
 				write_frame("", nil)
@@ -361,6 +345,13 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	ctx, cancel_first := context.WithCancelCause(ctx)
+	defer cancel_first(nil)
+	first_limit := s.cfg.FirstOutputTimeout.Duration()
+	first_timeout := fmt.Errorf("no visible output within %s: %w", first_limit, context.DeadlineExceeded)
+	first_timer := time.AfterFunc(first_limit, func() { cancel_first(first_timeout) })
+	defer first_timer.Stop()
+
 	var res ChatResult
 	var text string
 	var outTools []ToolCall
@@ -368,12 +359,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		stream_filter := newStreamToolFilter()
 		var buffer streamBuffer
 		buffer.emit = func(delta string) {
-			firstTimer.Stop()
+			first_timer.Stop()
 			if req.Stream && ctx.Err() == nil {
 				writeChunk(map[string]any{"content": delta}, nil)
-				if debug != nil && ctx.Err() == nil {
-					debug.record_sent(len(delta))
-				}
 			}
 		}
 		emit := func(ev StreamEvent) error {
@@ -407,13 +395,13 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		if !started && len(outTools) == 0 && (req.Stream || !hasVisibleText(text)) {
 			return false, ErrEmptyResponse
 		}
-		firstTimer.Stop()
+		first_timer.Stop()
 		return started, nil
 	}
 	usedAccount, attempts, lastErr := s.run_chat(ctx, id, pinned, &in, resetToFullSession, run)
-	firstTimer.Stop()
-	if context.Cause(ctx) == errFirstOutputTimeout {
-		lastErr = errFirstOutputTimeout
+	first_timer.Stop()
+	if context.Cause(ctx) == first_timeout {
+		lastErr = first_timeout
 	}
 	stop_waiting()
 	writeResult := func(status int, payload any) {
@@ -424,7 +412,6 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if lastErr != nil {
-		debug.problem("failed", attempts, lastErr, STOP)
 		conv.reset()
 		switch {
 		case r.Context().Err() != nil:
@@ -436,16 +423,14 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		case ctx.Err() == context.DeadlineExceeded:
 			log.Printf("chat %s request_timeout elapsed=%s attempts=%d", id, time.Since(startedAt), attempts)
 		}
+		status, code := chat_error_status(lastErr)
+		logChatDone(id, startedAt, in, usedAccount, attempts, "failed", "", res.Usage, 0, lastErr)
+		payload := errorBody(code, lastErr.Error())
 		if !committed || !req.Stream {
-			status, code := chat_error_status(lastErr)
-			logChatDone(id, startedAt, in, usedAccount, attempts, "failed", "", res.Usage, 0, lastErr)
-			writeResult(status, errorBody(code, lastErr.Error()))
+			writeResult(status, payload)
 			return
 		}
-		logChatDone(id, startedAt, in, usedAccount, attempts, "failed", "", res.Usage, 0, lastErr)
-		_, code := chat_error_status(lastErr)
-		write_data_body, _ := json.Marshal(errorBody(code, lastErr.Error()))
-		write_data(write_data_body)
+		writeRaw(payload)
 		write_data([]byte("[DONE]"))
 		return
 	}

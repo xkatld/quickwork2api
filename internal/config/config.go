@@ -56,22 +56,24 @@ type Admin struct {
 
 // Config is the server configuration stored in config.json.
 type Config struct {
-	Addr             string   `json:"addr"`
-	Database         string   `json:"database"`
-	APIKeys          []string `json:"api_keys"`
-	Models           []string `json:"models"`
-	DefaultModel     string   `json:"default_model"`
-	RequestTimeout   Duration `json:"request_timeout"`
-	RefreshBefore    Duration `json:"refresh_before"`
-	MaxAttempts      int      `json:"max_attempts"`
-	AppVersion       string   `json:"app_version"`
-	Surface          string   `json:"surface"`
-	OutpostID        string   `json:"outpost_id"`
-	WorkingSessionID string   `json:"working_session_id"`
-	Timezone         string   `json:"timezone"`
-	Locale           string   `json:"locale"`
-	ThinkingEffort   string   `json:"thinking_effort"`
-	ChatAgentID      string   `json:"chat_agent_id"`
+	Addr                 string   `json:"addr"`
+	Database             string   `json:"database"`
+	APIKeys              []string `json:"api_keys"`
+	Models               []string `json:"models"`
+	DefaultModel         string   `json:"default_model"`
+	RequestTimeout       Duration `json:"request_timeout"`
+	QueueTimeout         Duration `json:"queue_timeout"`
+	FirstOutputTimeout   Duration `json:"first_output_timeout"`
+	RefreshBefore        Duration `json:"refresh_before"`
+	MaxAttempts          int      `json:"max_attempts"`
+	AppVersion           string   `json:"app_version"`
+	Surface              string   `json:"surface"`
+	OutpostID            string   `json:"outpost_id"`
+	WorkingSessionID     string   `json:"working_session_id"`
+	Timezone             string   `json:"timezone"`
+	Locale               string   `json:"locale"`
+	ThinkingEffort       string   `json:"thinking_effort"`
+	ChatAgentID          string   `json:"chat_agent_id"`
 	KeepSessions         bool     `json:"keep_sessions"`
 	SessionReuse         bool     `json:"session_reuse"`
 	SessionTTL           Duration `json:"session_ttl"`
@@ -89,19 +91,21 @@ type Config struct {
 // Default returns the built-in configuration.
 func Default() Config {
 	return Config{
-		Addr:           "127.0.0.1:8080",
-		Database:       "data/quickwork.db",
-		APIKeys:        []string{},
-		Models:         []string{"smart", "fast", "balanced", "auto"},
-		DefaultModel:   "smart",
-		RequestTimeout: Duration(5 * time.Minute),
-		RefreshBefore:  Duration(10 * time.Minute),
-		MaxAttempts:    3,
-		AppVersion:     "1.2.4660",
-		Surface:        "QUICK_WORK_DESKTOP_WINDOWS",
-		Timezone:       "UTC",
-		Locale:         "en-US",
-		ThinkingEffort: "",
+		Addr:                 "127.0.0.1:8080",
+		Database:             "data/quickwork.db",
+		APIKeys:              []string{},
+		Models:               []string{"smart", "fast", "balanced", "auto"},
+		DefaultModel:         "smart",
+		RequestTimeout:       Duration(5 * time.Minute),
+		QueueTimeout:         Duration(time.Minute),
+		FirstOutputTimeout:   Duration(2 * time.Minute),
+		RefreshBefore:        Duration(10 * time.Minute),
+		MaxAttempts:          3,
+		AppVersion:           "1.2.4660",
+		Surface:              "QUICK_WORK_DESKTOP_WINDOWS",
+		Timezone:             "UTC",
+		Locale:               "en-US",
+		ThinkingEffort:       "",
 		KeepSessions:         false,
 		SessionReuse:         true,
 		SessionTTL:           Duration(30 * time.Minute),
@@ -186,6 +190,12 @@ func applyDefaults(c *Config) {
 	}
 	if c.RequestTimeout <= 0 {
 		c.RequestTimeout = d.RequestTimeout
+	}
+	if c.QueueTimeout <= 0 {
+		c.QueueTimeout = d.QueueTimeout
+	}
+	if c.FirstOutputTimeout <= 0 {
+		c.FirstOutputTimeout = d.FirstOutputTimeout
 	}
 	if c.RefreshBefore < 0 {
 		c.RefreshBefore = d.RefreshBefore

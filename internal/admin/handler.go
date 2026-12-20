@@ -27,12 +27,11 @@ var staticFiles embed.FS
 const sessionCookieName = "qw_admin_session"
 
 type Handler struct {
-	cfg       *config.Config
-	store     *store.Store
-	accounts  *accounts.Manager
-	webFlows  *oauth.WebFlowManager
-	staticFS  fs.FS
-	DebugChat http.HandlerFunc
+	cfg      *config.Config
+	store    *store.Store
+	accounts *accounts.Manager
+	webFlows *oauth.WebFlowManager
+	staticFS fs.FS
 }
 
 func NewHandler(cfg *config.Config, st *store.Store, mgr *accounts.Manager) *Handler {
@@ -124,8 +123,6 @@ func (h *Handler) serveAPI(w http.ResponseWriter, r *http.Request) {
 		h.handleAuthPassword(w, r, user)
 	case p == "/overview" && r.Method == http.MethodGet:
 		h.handleOverview(w, r)
-	case p == "/debug/chat" && r.Method == http.MethodPost && h.DebugChat != nil:
-		h.DebugChat(w, r)
 	case p == "/accounts" && r.Method == http.MethodGet:
 		h.handleListAccounts(w, r)
 	case p == "/accounts/refresh-all" && r.Method == http.MethodPost:

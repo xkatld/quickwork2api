@@ -4,10 +4,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -77,23 +75,5 @@ func TestResponseEventParity(t *testing.T) {
 				}
 			})
 		}
-	}
-}
-
-func TestProgressBeforeEnd(t *testing.T) {
-	rec := httptest.NewRecorder()
-	d := &debugWriter{start: time.Now(), out: rec, controller: http.NewResponseController(rec), id: "chatcmpl-11111111111111111111111111111111", cancel: func() {}}
-	d.recordEvent("session_established")
-	d.recordEvent("tool_start")
-	d.recordEvent("private_event_name")
-	d.problem("failed", 1, errFirstOutputTimeout, STOP)
-	out := rec.Body.String()
-	for _, expected := range []string{d.id, `"event":"tool_start"`, `"event":"other"`, `"code":"first_output_timeout"`} {
-		if !strings.Contains(out, expected) {
-			t.Fatal(out)
-		}
-	}
-	if strings.Contains(out, "private_event_name") {
-		t.Fatal("unexpected event name exposed")
 	}
 }

@@ -2,15 +2,10 @@ package proxy
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"sync"
 	"time"
 )
-
-const firstOutputLimit = 60 * time.Second
-
-var errFirstOutputTimeout = fmt.Errorf("no visible output within %s: %w", firstOutputLimit, context.DeadlineExceeded)
 
 type streamBuffer struct {
 	prefix  strings.Builder
@@ -35,11 +30,15 @@ func (b *streamBuffer) push(delta string) {
 }
 
 func wait_heartbeat(ctx context.Context, pulse func()) func() {
+	return start_heartbeat(ctx, 5*time.Second, pulse)
+}
+
+func start_heartbeat(ctx context.Context, interval time.Duration, pulse func()) func() {
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		tick := time.NewTicker(5 * time.Second)
+		tick := time.NewTicker(interval)
 		defer tick.Stop()
 		for {
 			select {
@@ -48,6 +47,9 @@ func wait_heartbeat(ctx context.Context, pulse func()) func() {
 			case <-stop:
 				return
 			case <-tick.C:
+				if ctx.Err() != nil {
+					return
+				}
 				pulse()
 			}
 		}

@@ -20,12 +20,15 @@ import (
 )
 
 const (
-	defaultWSPath        = "/streaming/quickwork-chat-bidirectional-stream"
-	defaultGatewayWSPath = "/ws/service/SpaceNeedleConversationService/operation/ChatBidirectionalStream"
-	maxUserMessageBytes  = 63 * 1024
+	defaultWSPath               = "/streaming/quickwork-chat-bidirectional-stream"
+	defaultGatewayWSPath        = "/ws/service/SpaceNeedleConversationService/operation/ChatBidirectionalStream"
+	maxUserMessageBytes         = 63 * 1024
+	UPSTREAM_HEARTBEAT_INTERVAL = 25 * time.Second
+	HEARTBEAT_WRITE_TIMEOUT     = 5 * time.Second
 )
 
 var (
+	err_upstream_heartbeat    = errors.New("upstream heartbeat failed")
 	ErrUserMessageTooLarge    = errors.New("user_message exceeds the upstream 64 KB frame limit")
 	ErrUnauthorizedNativeTool = errors.New("upstream attempted unauthorized native tool execution")
 )
@@ -118,8 +121,6 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 	if err != nil {
 		return ChatResult{}, fmt.Errorf("upstream WebSocket dialer failed: %w", err)
 	}
-	debug := debug_from(ctx)
-	debug.trace(debugEvent{Stage: "connect"})
 	conn, resp, err := dialer.DialContext(ctx, wsURL, headers)
 	if err != nil {
 		detail := ""
@@ -131,7 +132,6 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 		return ChatResult{}, &UpstreamError{StatusCode: status, Err: fmt.Errorf("upstream WebSocket dial failed%s: %w", detail, err)}
 	}
 	defer conn.Close()
-	debug.trace(debugEvent{Stage: "connected", Status: http.StatusSwitchingProtocols})
 	stop_close := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop_close()
 
@@ -152,36 +152,22 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 		// {"eventType":"rawInputEvent","payload":{"payload":base64(json)}}.
 		return aidpEncode(string(body)), nil
 	}
-	messageType := websocket.BinaryMessage
+	write_frame := func(frame []byte, deadline time.Time) error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		if err := conn.SetWriteDeadline(deadline); err != nil {
+			return err
+		}
+		return conn.WriteMessage(websocket.BinaryMessage, frame)
+	}
 	send := func(v any) error {
 		frame, err := encode(v)
 		if err != nil {
 			return err
 		}
-		writeMu.Lock()
-		defer writeMu.Unlock()
-		return conn.WriteMessage(messageType, frame)
+		deadline, _ := ctx.Deadline()
+		return write_frame(frame, deadline)
 	}
-
-	// Keep the socket alive while the agent is thinking.
-	stopPing := make(chan struct{})
-	defer close(stopPing)
-	go func() {
-		ticker := time.NewTicker(25 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopPing:
-				return
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				writeMu.Lock()
-				_ = conn.WriteControl(websocket.PingMessage, []byte("ping"), time.Now().Add(5*time.Second))
-				writeMu.Unlock()
-			}
-		}
-	}()
 
 	var connect map[string]any
 	if gateway {
@@ -202,9 +188,27 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 	if err := send(connect); err != nil {
 		return ChatResult{}, fmt.Errorf("send session_connect: %w", err)
 	}
-	if err := send(map[string]any{"type": "federate_status", "payload": map[string]any{}}); err != nil {
+	status_frame, err := encode(map[string]any{"type": "federate_status", "payload": map[string]any{}})
+	if err != nil {
+		return ChatResult{}, fmt.Errorf("encode federate_status: %w", err)
+	}
+	send_status := func() error {
+		return write_frame(status_frame, time.Now().Add(HEARTBEAT_WRITE_TIMEOUT))
+	}
+	if err := send_status(); err != nil {
 		return ChatResult{}, fmt.Errorf("send federate_status: %w", err)
 	}
+	pulse := func() error {
+		if err := conn.WriteControl(websocket.PingMessage, []byte("ping"), time.Now().Add(HEARTBEAT_WRITE_TIMEOUT)); err != nil {
+			return fmt.Errorf("ping: %w", err)
+		}
+		if err := send_status(); err != nil {
+			return fmt.Errorf("federate_status: %w", err)
+		}
+		return nil
+	}
+	stop_heartbeat := upstream_heartbeat(ctx, pulse, conn.Close)
+	defer stop_heartbeat()
 	if in.CreateSession {
 		if err := send(map[string]any{
 			"type":    "session_create",
@@ -281,10 +285,15 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 	if err := send(map[string]any{"type": "user_message", "payload": payload}); err != nil {
 		return ChatResult{}, fmt.Errorf("send user_message: %w", err)
 	}
-	debug.trace(debugEvent{Stage: "sent"})
 
 	result, err := u.readEvents(ctx, conn, gateway, threadID, in.BridgeActive, in.AllowedTools, onEvent)
 	result.ThreadID = threadID
+	if heartbeat_err := stop_heartbeat(); heartbeat_err != nil && ctx.Err() == nil {
+		if err != nil {
+			return result, heartbeat_err
+		}
+		log.Printf("chat completed during heartbeat failure: %v", heartbeat_err)
+	}
 	if in.DeleteSession {
 		_ = send(map[string]any{"type": "session_delete", "payload": map[string]any{"session_id": threadID}})
 	}
@@ -292,6 +301,23 @@ func (u *Upstream) Chat(ctx context.Context, sess *Session, in ChatInput, onEven
 		return result, err
 	}
 	return result, nil
+}
+
+func upstream_heartbeat(ctx context.Context, pulse, close_socket func() error) func() error {
+	pulse_ctx, cancel := context.WithCancel(ctx)
+	var failure error
+	stop := start_heartbeat(pulse_ctx, UPSTREAM_HEARTBEAT_INTERVAL, func() {
+		if err := pulse(); err != nil && pulse_ctx.Err() == nil {
+			failure = fmt.Errorf("%w: %w", err_upstream_heartbeat, err)
+			cancel()
+			_ = close_socket()
+		}
+	})
+	return sync.OnceValue(func() error {
+		stop()
+		cancel()
+		return failure
+	})
 }
 
 func (u *Upstream) dialInfo(sess *Session) (wsURL string, headers http.Header, gateway bool, err error) {
@@ -504,11 +530,6 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 		"chat_complete":  true,
 	}
 	var pendingFrames []string
-	debug := debug_from(ctx)
-	if debug != nil {
-		debug.timings = streamTimings{}
-		debug.events = nil
-	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -572,17 +593,9 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 			Payload json.RawMessage `json:"payload"`
 		}
 		if err := json.Unmarshal([]byte(jsonStr), &env); err != nil {
-			debug.recordEvent("invalid_json")
 			continue
 		}
-		debug.recordEvent(env.Type)
-		if len(eventCounts) == 0 {
-			debug.trace(debugEvent{Stage: "first_event", Bytes: len(jsonStr)})
-		}
 		eventCounts[env.Type]++
-		if debug != nil && debug.timings.FirstMS == nil && env.Type != "text_delta" && env.Type != "text_complete" {
-			debug.timings.EventsBeforeText++
-		}
 		switch env.Type {
 		case "message_start", "text_delta", "tool_start":
 			completeDeadline = time.Time{}
@@ -595,10 +608,6 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 			complete := env.Type == "text_complete"
 			delta := deltaText(env.Payload)
 			if delta == "" {
-				if debug != nil {
-					debug.timings.EmptyDeltas++
-					debug.recordEvent("empty_delta")
-				}
 				continue
 			}
 			if complete {
@@ -618,7 +627,6 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 				delta = leading.String() + delta
 				leading.Reset()
 			}
-			debug.record_text(delta, complete)
 			text.WriteString(delta)
 			if onEvent != nil {
 				if err := onEvent(StreamEvent{Type: "text", Text: delta}); err != nil {
@@ -792,8 +800,10 @@ func (u *Upstream) readEvents(ctx context.Context, conn *websocket.Conn, gateway
 				return finish()
 			}
 			if env.Type == "ping" {
-				// Best effort pong; ignore errors.
-				_ = conn.WriteControl(websocket.PongMessage, []byte("pong"), time.Now().Add(3*time.Second))
+				if err := conn.WriteControl(websocket.PongMessage, []byte("pong"), time.Now().Add(HEARTBEAT_WRITE_TIMEOUT)); err != nil {
+					res, _ := finish()
+					return res, fmt.Errorf("%w: pong: %w", err_upstream_heartbeat, err)
+				}
 			}
 		}
 	}

@@ -155,12 +155,18 @@ func TestLongDrawingOverMinute(t *testing.T) {
 				} else {
 					_ = conn.WriteJSON(map[string]string{"type": "text_delta", "payload": " \u200b"})
 					_ = conn.SetReadDeadline(time.Now().Add(68 * time.Second))
-					_, _, _ = conn.ReadMessage()
-					return
+					for {
+						_, frame, err := conn.ReadMessage()
+						if err != nil {
+							return
+						}
+						check_status_frame(t, frame)
+					}
 				}
 				sendTask(conn, upstream)
 			})
 			srv.cfg.RequestTimeout = config.Duration(80 * time.Second)
+			srv.cfg.FirstOutputTimeout = config.Duration(time.Minute)
 			client := http.Client{Timeout: 75 * time.Second}
 			start := time.Now()
 			req, err := http.NewRequest(http.MethodPost, endpoint, taskBody("fast", stream))
@@ -203,6 +209,102 @@ func TestLongDrawingOverMinute(t *testing.T) {
 			}
 			if !stream && !json.Valid(data) {
 				t.Fatal("invalid JSON")
+			}
+		})
+	}
+}
+
+func check_status_frame(t *testing.T, frame []byte) {
+	t.Helper()
+	raw, ok := decodeMockClientFrame(frame)
+	var event struct {
+		Type    string         `json:"type"`
+		Payload map[string]any `json:"payload"`
+	}
+	if !ok || json.Unmarshal([]byte(raw), &event) != nil || event.Type != "federate_status" || event.Payload == nil || len(event.Payload) != 0 {
+		t.Error("长任务期间收到非保活业务帧")
+	}
+}
+
+func TestLongUpstreamHeartbeat(t *testing.T) {
+	if os.Getenv("QUICKPROXY_LONG_TEST") != "1" {
+		t.Skip("opt-in wall clock test")
+	}
+	t.Parallel()
+	for _, stream := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stream_%t", stream), func(t *testing.T) {
+			t.Parallel()
+			srv, endpoint := taskServer(t, func(conn *websocket.Conn, mode string) {
+				if err := conn.WriteJSON(map[string]string{"type": "text_delta", "payload": "begin"}); err != nil {
+					t.Error(err)
+					return
+				}
+				for range 4 {
+					_ = conn.SetReadDeadline(time.Now().Add(32 * time.Second))
+					kind, frame, err := conn.ReadMessage()
+					if err != nil || kind != websocket.BinaryMessage {
+						t.Errorf("未收到应用层保活帧: %v", err)
+						return
+					}
+					check_status_frame(t, frame)
+					if err := conn.WriteJSON(map[string]string{"type": "federate_status"}); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+				sendTask(conn, mode)
+			})
+			srv.cfg.RequestTimeout = config.Duration(115 * time.Second)
+			srv.cfg.MaxAttempts = 1
+			start := time.Now()
+			client := http.Client{Timeout: 120 * time.Second}
+			response, err := client.Post(endpoint, "application/json", taskBody("fast", stream))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			body, err := io.ReadAll(response.Body)
+			out := string(body)
+			if err != nil || response.StatusCode != 200 || time.Since(start) <= 95*time.Second || !strings.Contains(out, "begin") || !strings.Contains(out, "fast") || !strings.Contains(out, `"finish_reason":"stop"`) || strings.Contains(out, `"error"`) {
+				t.Fatalf("长任务结果异常: %v %s", err, out)
+			}
+			if stream && strings.Count(out, "data: [DONE]") != 1 || !stream && !json.Valid(body) {
+				t.Fatal("长任务响应格式异常")
+			}
+		})
+	}
+}
+
+func TestQueueAndFirstOutputBudgets(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		queue, first, hold time.Duration
+		status             int
+		want               string
+	}{
+		{"separate", 2 * time.Second, 300 * time.Millisecond, 450 * time.Millisecond, 200, "fast"},
+		{"queue_limit", 60 * time.Millisecond, time.Second, 300 * time.Millisecond, 504, "session_timeout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, endpoint := taskServer(t, sendTask)
+			srv.cfg.QueueTimeout = config.Duration(tc.queue)
+			srv.cfg.FirstOutputTimeout = config.Duration(tc.first)
+			req := httptest.NewRequest(http.MethodPost, endpoint, taskBody("fast", false))
+			req.Header.Set("X-Conversation-Id", "queued")
+			locked, err := srv.sessions.acquire(t.Context(), conversationKey(req, &ChatRequest{}, "", false, nil))
+			if err != nil {
+				t.Fatal(err)
+			}
+			released := make(chan struct{})
+			time.AfterFunc(tc.hold, func() {
+				srv.sessions.release(locked)
+				close(released)
+			})
+			recorder := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(recorder, req)
+			<-released
+			if recorder.Code != tc.status || !strings.Contains(recorder.Body.String(), tc.want) {
+				t.Fatalf("排队结果异常: %d %s", recorder.Code, recorder.Body.String())
 			}
 		})
 	}

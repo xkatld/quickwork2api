@@ -18,16 +18,12 @@ const KeysPanel = lazy(() =>
 const OverviewPanel = lazy(() =>
   import('./components/overview_panel').then((m) => ({ default: m.OverviewPanel }))
 )
-const DebugPanel = lazy(() =>
-  import('./components/debug_panel').then((m) => ({ default: m.DebugPanel }))
-)
 
 const PANELS = {
   accounts: AccountsPanel,
   proxies: ProxiesPanel,
   overview: OverviewPanel,
   keys: KeysPanel,
-  debug: DebugPanel,
 }
 
 export function App() {

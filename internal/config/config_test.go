@@ -44,3 +44,26 @@ func TestLoadExplicitAdminDisabled(t *testing.T) {
 		t.Fatalf("expected Admin.SessionTTL fallback 24h, got %s", cfg.Admin.SessionTTL)
 	}
 }
+
+func TestLongRequestTimeouts(t *testing.T) {
+	for _, tc := range []struct {
+		body         string
+		queue, first time.Duration
+	}{
+		{`{}`, time.Minute, 2 * time.Minute},
+		{`{"queue_timeout":"10s","first_output_timeout":180}`, 10 * time.Second, 3 * time.Minute},
+		{`{"queue_timeout":-1,"first_output_timeout":0}`, time.Minute, 2 * time.Minute},
+	} {
+		path := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(path, []byte(tc.body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.QueueTimeout.Duration() != tc.queue || cfg.FirstOutputTimeout.Duration() != tc.first || cfg.RequestTimeout.Duration() != 5*time.Minute {
+			t.Fatal("请求超时配置错误")
+		}
+	}
+}

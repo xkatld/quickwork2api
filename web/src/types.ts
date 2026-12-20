@@ -1,4 +1,4 @@
-export type NavTab = 'accounts' | 'proxies' | 'keys' | 'overview' | 'debug'
+export type NavTab = 'accounts' | 'proxies' | 'keys' | 'overview'
 
 export type AccountFilter = 'all' | 'healthy' | 'expiring' | 'expired' | 'disabled'
 

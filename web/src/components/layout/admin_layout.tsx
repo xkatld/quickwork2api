@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import {
   ChevronsUpDown, KeyRound, Layers, LayoutDashboard, LogOut, Network,
-  Search, SquareTerminal, Users, type LucideIcon,
+  Search, Users, type LucideIcon,
 } from 'lucide-react'
 import type { NavTab } from '@/types'
 import { getCookie } from '@/lib/cookies'
@@ -28,7 +28,6 @@ const PAGES: { id: NavTab; title: string; icon: LucideIcon; divider?: boolean }[
   { id: 'accounts', title: '账号管理', icon: Users, divider: true },
   { id: 'proxies', title: '家宽代理', icon: Network },
   { id: 'keys', title: '密钥管理', icon: KeyRound },
-  { id: 'debug', title: '接口调试', icon: SquareTerminal, divider: true },
 ]
 
 interface NavigationProps {
