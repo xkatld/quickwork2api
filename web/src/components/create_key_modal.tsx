@@ -1,7 +1,20 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useState, type FormEvent } from 'react'
+import { Check, Copy, Loader2 } from 'lucide-react'
+import { Alert, AlertDescription } from '@/components/ui/alert'
+import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { ApiError, create_key } from '../api_client'
 import { copy_text } from '../format_utils'
-import type { ApiKeyItem } from '../types'
+import type { ApiKeyItem, CreateKeyResponse } from '../types'
 
 interface CreateKeyModalProps {
   on_close: () => void
@@ -9,134 +22,98 @@ interface CreateKeyModalProps {
   on_unauthorized: () => void
 }
 
-export function CreateKeyModal({
-  on_close,
-  on_created,
-  on_unauthorized
-}: CreateKeyModalProps) {
-  const [name, set_name] = useState('')
+export function CreateKeyModal({ on_close, on_created, on_unauthorized }: CreateKeyModalProps) {
+  const [created, set_created] = useState<CreateKeyResponse | null>(null)
   const [submitting, set_submitting] = useState(false)
   const [error_msg, set_error_msg] = useState('')
-  const [plaintext, set_plaintext] = useState('')
-  const [created_item, set_created_item] = useState<ApiKeyItem | null>(null)
   const [copied, set_copied] = useState(false)
 
-  async function handle_submit(event: FormEvent) {
+  async function handle_submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    const trimmed = name.trim()
-    if (!trimmed) {
+    if (submitting || created) return
+    const name = String(new FormData(event.currentTarget).get('name') ?? '').trim()
+    if (!name) {
       set_error_msg('请输入密钥名称')
       return
     }
     set_error_msg('')
     set_submitting(true)
     try {
-      const res = await create_key(trimmed)
-      set_plaintext(res.plaintext)
-      set_created_item(res.key)
+      set_created(await create_key(name))
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         on_unauthorized()
         return
       }
-      set_error_msg(err instanceof Error ? err.message : '创建 API Key 失败')
+      set_error_msg(err instanceof Error ? err.message : '创建密钥失败')
     } finally {
       set_submitting(false)
     }
   }
 
   async function handle_copy() {
-    const ok = await copy_text(plaintext)
+    if (!created) return
+    const ok = await copy_text(created.plaintext)
     set_copied(ok)
+    set_error_msg(ok ? '' : '复制失败，请手动选中并复制密钥')
   }
 
-  const handle_finish = useCallback(() => {
-    if (created_item) {
-      on_created(created_item)
-    } else {
-      on_close()
-    }
-  }, [created_item, on_created, on_close])
-
-  useEffect(() => {
-    function handle_keydown(event: KeyboardEvent) {
-      if (event.key === 'Escape' && !submitting) {
-        handle_finish()
-      }
-    }
-    window.addEventListener('keydown', handle_keydown)
-    return () => window.removeEventListener('keydown', handle_keydown)
-  }, [submitting, handle_finish])
+  function handle_finish() {
+    if (submitting) return
+    if (created) on_created(created.key)
+    else on_close()
+  }
 
   return (
-    <div
-      className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="新建 API Key"
-      onClick={() => {
-        if (!submitting) {
-          handle_finish()
-        }
-      }}
-    >
-      <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
-        <div className="sheet-handle" aria-hidden="true" />
-        <div className="panel-header">
-          <h2 className="panel-title">{plaintext ? '密钥已创建' : '新建 API Key'}</h2>
-          <button type="button" className="btn btn-sm" onClick={handle_finish} disabled={submitting}>
-            关闭
-          </button>
-        </div>
-
-        <div className="panel-body">
-          {error_msg ? <div className="banner banner-error">{error_msg}</div> : null}
-
-          {plaintext ? (
-            <div>
-              <div className="banner banner-info">
-                明文密钥仅在此处展示一次，关闭后无法再次查看，请立即复制保存。
-              </div>
-              <div className="code-box">{plaintext}</div>
-              <div className="sheet-actions-row">
-                <button type="button" className="btn btn-primary" onClick={handle_copy}>
-                  {copied ? '已复制到剪贴板' : '复制明文密钥'}
-                </button>
-                <button type="button" className="btn" onClick={handle_finish}>
-                  完成
-                </button>
-              </div>
+    <Dialog open onOpenChange={(open) => { if (!open) handle_finish() }}>
+      <DialogContent className='sm:max-w-md' {...(!created && { 'aria-describedby': undefined })} showCloseButton={!submitting}>
+        <DialogHeader>
+          <DialogTitle>{created ? '密钥已创建' : '创建密钥'}</DialogTitle>
+          {created && <DialogDescription>密钥仅显示一次，请在关闭前复制保存。</DialogDescription>}
+        </DialogHeader>
+        {error_msg ? (
+          <Alert variant='destructive'>
+            <AlertDescription>{error_msg}</AlertDescription>
+          </Alert>
+        ) : null}
+        {created ? (
+          <>
+            <code className='rounded-md border bg-muted p-3 text-sm break-all select-all'>
+              {created.plaintext}
+            </code>
+            <DialogFooter>
+              <Button variant='outline' onClick={handle_finish}>完成</Button>
+              <Button onClick={handle_copy} autoFocus>
+                {copied ? <Check /> : <Copy />}
+                {copied ? '已复制' : '复制密钥'}
+              </Button>
+            </DialogFooter>
+          </>
+        ) : (
+          <form className='grid gap-5' onSubmit={handle_submit}>
+            <div className='grid gap-2'>
+              <Label htmlFor='new-key-name'>密钥名称</Label>
+              <Input
+                id='new-key-name'
+                name='name'
+                placeholder='例如 生产网关'
+                disabled={submitting}
+                autoFocus
+                required
+              />
             </div>
-          ) : (
-            <form onSubmit={handle_submit}>
-              <div className="form-field">
-                <label className="form-label" htmlFor="new-key-name">
-                  密钥名称
-                </label>
-                <input
-                  id="new-key-name"
-                  className="input"
-                  type="text"
-                  value={name}
-                  onChange={(e) => set_name(e.target.value)}
-                  placeholder="例如 cursor-client 或 prod-gateway"
-                  autoFocus
-                  required
-                />
-                <div className="form-hint">用于区分不同客户端或调用方的使用计数。</div>
-              </div>
-              <div className="sheet-actions-row sheet-actions-end">
-                <button type="button" className="btn" onClick={on_close} disabled={submitting}>
-                  取消
-                </button>
-                <button type="submit" className="btn btn-primary" disabled={submitting}>
-                  {submitting ? '正在创建...' : '生成密钥'}
-                </button>
-              </div>
-            </form>
-          )}
-        </div>
-      </div>
-    </div>
+            <DialogFooter>
+              <Button type='button' variant='outline' onClick={handle_finish} disabled={submitting}>
+                取消
+              </Button>
+              <Button type='submit' disabled={submitting}>
+                {submitting ? <Loader2 className='animate-spin' /> : null}
+                生成密钥
+              </Button>
+            </DialogFooter>
+          </form>
+        )}
+      </DialogContent>
+    </Dialog>
   )
 }

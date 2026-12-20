@@ -10,9 +10,13 @@ import {
   refresh_all_accounts,
   toggle_account
 } from '../api_client'
-import { derive_account_state } from '../format_utils'
-import type { AccountFilter, AccountItem, ProxyItem } from '../types'
-import { AccountRow } from './account_row'
+import { derive_account_state, format_provider_label } from '../format_utils'
+import type { AccountItem, ProxyItem } from '../types'
+import { Network, Plus, RefreshCw } from 'lucide-react'
+import { AccountActions, account_fields, account_name, type AccountEntry } from './account_row'
+import { PageHeader, set_feedback } from './data_table/controls'
+import { DataTable } from './data_table/data_table'
+import { Button } from './ui/button'
 
 const OAuthWizardDrawer = lazy(() =>
   import('./oauth_wizard_drawer').then((m) => ({ default: m.OAuthWizardDrawer }))
@@ -29,10 +33,7 @@ export function AccountsPanel({ on_unauthorized }: AccountsPanelProps) {
   const [refreshing_all, set_refreshing_all] = useState(false)
   const [assigning_proxies, set_assigning_proxies] = useState(false)
   const [busy_id, set_busy_id] = useState<number | null>(null)
-  const [filter, set_filter] = useState<AccountFilter>('all')
-  const [keyword, set_keyword] = useState('')
   const [drawer_open, set_drawer_open] = useState(false)
-  const [feedback, set_feedback] = useState<{ kind: 'error' | 'success' | 'warn'; text: string } | null>(null)
 
   const load_accounts = useCallback(
     async (signal?: AbortSignal) => {
@@ -99,42 +100,20 @@ export function AccountsPanel({ on_unauthorized }: AccountsPanelProps) {
     return () => controller.abort()
   }, [load_accounts])
 
-  const now_sec = Math.floor(Date.now() / 1000)
-  let healthy_count = 0
-  let expiring_count = 0
-  let expired_count = 0
-  let disabled_count = 0
-  const normalized_keyword = keyword.trim().toLowerCase()
+  const [now_sec, set_now_sec] = useState(() => Math.floor(Date.now() / 1000))
+  useEffect(() => {
+    const timer = window.setInterval(() => set_now_sec(Math.floor(Date.now() / 1000)), 30000)
+    return () => window.clearInterval(timer)
+  }, [])
 
-  const filtered_accounts: AccountItem[] = []
-  for (const item of accounts) {
-    const state = derive_account_state(item, now_sec)
-    if (state === 'healthy') {
-      healthy_count += 1
-    } else if (state === 'expiring') {
-      expiring_count += 1
-    } else if (state === 'expired') {
-      expired_count += 1
-    } else {
-      disabled_count += 1
-    }
-
-    if (filter !== 'all' && state !== filter) {
-      continue
-    }
-    if (normalized_keyword) {
-      const haystack = `${item.email} ${item.display_name} ${item.provider} ${item.region}`.toLowerCase()
-      if (!haystack.includes(normalized_keyword)) {
-        continue
-      }
-    }
-    filtered_accounts.push(item)
-  }
+  const providers = useMemo(() => Array.from(new Set(accounts.map((item) => format_provider_label(item.provider)))), [accounts])
+  const entries = useMemo(() => accounts.map((item) => ({
+    ...item, state: derive_account_state(item, now_sec),
+  })), [accounts, now_sec])
 
   const handle_refresh = useCallback(
     async (id: number) => {
       set_busy_id(id)
-      set_feedback(null)
       try {
         const updated = await refresh_account(id)
         if (updated) {
@@ -163,7 +142,6 @@ export function AccountsPanel({ on_unauthorized }: AccountsPanelProps) {
   const handle_toggle = useCallback(
     async (id: number) => {
       set_busy_id(id)
-      set_feedback(null)
       try {
         const updated = await toggle_account(id)
         if (updated) {
@@ -192,7 +170,6 @@ export function AccountsPanel({ on_unauthorized }: AccountsPanelProps) {
   const handle_delete = useCallback(
     async (id: number) => {
       set_busy_id(id)
-      set_feedback(null)
       try {
         await delete_account(id)
         set_accounts((prev) => prev.filter((row) => row.id !== id))
@@ -224,7 +201,6 @@ export function AccountsPanel({ on_unauthorized }: AccountsPanelProps) {
   const handle_bind_proxy = useCallback(
     async (account_id: number, proxy_id: number) => {
       set_busy_id(account_id)
-      set_feedback(null)
       try {
         const updated = await bind_account_proxy(account_id, proxy_id)
         if (updated) {
@@ -268,7 +244,6 @@ export function AccountsPanel({ on_unauthorized }: AccountsPanelProps) {
 
   async function handle_assign_proxies() {
     set_assigning_proxies(true)
-    set_feedback(null)
     try {
       const res = await assign_proxies('unassigned')
       await load_accounts()
@@ -292,7 +267,6 @@ export function AccountsPanel({ on_unauthorized }: AccountsPanelProps) {
 
   async function handle_refresh_all() {
     set_refreshing_all(true)
-    set_feedback(null)
     try {
       const summary = await refresh_all_accounts()
       await load_accounts()
@@ -321,178 +295,27 @@ export function AccountsPanel({ on_unauthorized }: AccountsPanelProps) {
     }
   }
 
+  const busy = loading || assigning_proxies || refreshing_all || busy_id !== null
+  const fields = account_fields({ providers, proxies, proxy_map, busy, now_sec, bind: handle_bind_proxy })
+
   return (
-    <div className="main-container">
-      <header className="page-header">
-        <div>
-          <h1 className="page-title">多账号管理台账</h1>
-          <p className="page-desc">
-            管理上游 QuickWork OAuth 账号池、令牌刷新状态与最近错误信息。
-          </p>
-        </div>
-        <div className="header-actions header-actions-grid">
-          <button
-            type="button"
-            className="btn"
-            disabled={assigning_proxies || loading}
-            onClick={handle_assign_proxies}
-          >
-            {assigning_proxies ? '正在分配...' : '一键分配家宽'}
-          </button>
-          <button
-            type="button"
-            className="btn"
-            disabled={refreshing_all || loading}
-            onClick={handle_refresh_all}
-          >
-            {refreshing_all ? '正在全量刷新...' : '全量刷新'}
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary btn-main-action"
-            onClick={() => set_drawer_open(true)}
-          >
-            新增 OAuth 账号
-          </button>
-        </div>
-      </header>
-
-      {feedback ? (
-        <div
-          className={
-            feedback.kind === 'error'
-              ? 'banner banner-error'
-              : feedback.kind === 'warn'
-                ? 'banner banner-warn'
-                : 'banner banner-success'
-          }
-        >
-          {feedback.text}
-        </div>
-      ) : null}
-
-      <section className="metrics-bar metrics-scroll" aria-label="账号状态统计">
-        <div className="metric-cell">
-          <div className="metric-label">账号总数</div>
-          <div className="metric-value">{accounts.length}</div>
-        </div>
-        <div className="metric-cell">
-          <div className="metric-label">可用</div>
-          <div className="metric-value metric-healthy">{healthy_count}</div>
-        </div>
-        <div className="metric-cell">
-          <div className="metric-label">即将过期</div>
-          <div className="metric-value metric-warn">{expiring_count}</div>
-        </div>
-        <div className="metric-cell">
-          <div className="metric-label">已过期</div>
-          <div className="metric-value metric-danger">{expired_count}</div>
-        </div>
-        <div className="metric-cell">
-          <div className="metric-label">已禁用</div>
-          <div className="metric-value metric-disabled">{disabled_count}</div>
-        </div>
-      </section>
-
-      <section className="surface-panel panel-list-host">
-        <div className="toolbar">
-          <div className="filter-tabs" role="tablist" aria-label="账号状态筛选">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filter === 'all'}
-              className={filter === 'all' ? 'filter-tab filter-tab-active' : 'filter-tab'}
-              onClick={() => set_filter('all')}
-            >
-              全部 {accounts.length}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filter === 'healthy'}
-              className={filter === 'healthy' ? 'filter-tab filter-tab-active' : 'filter-tab'}
-              onClick={() => set_filter('healthy')}
-            >
-              可用 {healthy_count}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filter === 'expiring'}
-              className={filter === 'expiring' ? 'filter-tab filter-tab-active' : 'filter-tab'}
-              onClick={() => set_filter('expiring')}
-            >
-              即将过期 {expiring_count}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filter === 'expired'}
-              className={filter === 'expired' ? 'filter-tab filter-tab-active' : 'filter-tab'}
-              onClick={() => set_filter('expired')}
-            >
-              已过期 {expired_count}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filter === 'disabled'}
-              className={filter === 'disabled' ? 'filter-tab filter-tab-active' : 'filter-tab'}
-              onClick={() => set_filter('disabled')}
-            >
-              已禁用 {disabled_count}
-            </button>
-          </div>
-          <input
-            type="search"
-            className="input search-input"
-            placeholder="搜索邮箱、Provider 或区域"
-            value={keyword}
-            onChange={(e) => set_keyword(e.target.value)}
-          />
-        </div>
-
-        {loading && accounts.length === 0 ? (
-          <div className="empty-state">正在加载账号台账...</div>
-        ) : filtered_accounts.length === 0 ? (
-          <div className="empty-state">
-            {accounts.length === 0
-              ? '暂无上游账号，点击右上角新增 OAuth 账号。'
-              : '当前筛选条件下无匹配账号。'}
-          </div>
-        ) : (
-          <div className="table-wrap">
-            <table className="data-table account-table">
-              <thead>
-                <tr>
-                  <th>账号与来源</th>
-                  <th>家宽代理</th>
-                  <th>状态</th>
-                  <th>令牌有效期</th>
-                  <th>调用统计</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filtered_accounts.map((account) => (
-                  <AccountRow
-                    key={account.id}
-                    account={account}
-                    proxies={proxies}
-                    proxy_map={proxy_map}
-                    now_sec={now_sec}
-                    busy_id={busy_id}
-                    on_refresh={handle_refresh}
-                    on_toggle={handle_toggle}
-                    on_delete={handle_delete}
-                    on_bind_proxy={handle_bind_proxy}
-                  />
-                ))}
-              </tbody>
-            </table>
-          </div>
+    <div className='space-y-5'>
+      <PageHeader title='账号管理'>
+        <Button variant='outline' disabled={busy || !accounts.length} onClick={handle_assign_proxies}>
+          <Network />{assigning_proxies ? '分配中' : '分配代理'}
+        </Button>
+        <Button variant='outline' disabled={busy || !accounts.length} onClick={handle_refresh_all}>
+          <RefreshCw className={refreshing_all ? 'animate-spin' : ''} />{refreshing_all ? '刷新中' : '全部刷新'}
+        </Button>
+        <Button onClick={() => set_drawer_open(true)} disabled={busy}><Plus />添加账号</Button>
+      </PageHeader>
+      <DataTable<AccountEntry> data={entries} fields={fields} name={account_name} busy={busy} loading={loading}
+        placeholder='搜索邮箱、名称或区域'
+        empty_action={{ label: '添加账号', run: () => set_drawer_open(true) }}
+        actions={(item) => (
+          <AccountActions item={item} busy={busy} on_refresh={handle_refresh} on_toggle={handle_toggle} on_delete={handle_delete} />
         )}
-      </section>
+      />
 
       {drawer_open ? (
         <Suspense fallback={null}>
@@ -501,7 +324,7 @@ export function AccountsPanel({ on_unauthorized }: AccountsPanelProps) {
             on_close={() => set_drawer_open(false)}
             on_completed={() => {
               set_drawer_open(false)
-              set_feedback({ kind: 'success', text: '新 OAuth 账号已添加' })
+              set_feedback({ kind: 'success', text: '账号已添加' })
               void load_accounts()
             }}
             on_unauthorized={on_unauthorized}
